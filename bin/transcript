@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""transcript: search and read past Claude Code, Codex and Copilot CLI sessions.
+"""transcript: search and read past Claude Code, Codex, Copilot, Antigravity and Cursor CLI sessions.
 
 	transcript sessions [-a AGENT] [-p PROJ] [-n 20]          newest first: date, agent, id, folder, first prompt
 	transcript find TERM... [-r] [--role R] [--since DATE] [-a AGENT] [-p PROJ] [-n 30]
@@ -8,8 +8,8 @@
 	transcript tools ID [--name NAME] [--grep RE] [--full]     its tool calls with their inputs
 
 ID is a session id or a unique prefix of one. Roles: user, assistant, tool (a call), result (its output).
-AGENT: claude, codex, copilot. PROJ matches the session's folder (substring). The calling Claude Code session
-is left out of find (--self keeps it). Locations follow CLAUDE_CONFIG_DIR, CODEX_HOME and COPILOT_HOME.
+AGENT: claude, codex, copilot, antigravity, cursor. PROJ matches the session's folder (substring). The calling
+Claude Code session is left out of find (--self keeps it). Locations follow CLAUDE_CONFIG_DIR, CODEX_HOME and COPILOT_HOME.
 """
 
 import argparse
@@ -25,7 +25,15 @@ HOME = os.path.expanduser('~')
 CLAUDE = os.environ.get('CLAUDE_CONFIG_DIR') or f'{HOME}/.claude'
 CODEX = os.environ.get('CODEX_HOME') or f'{HOME}/.codex'
 COPILOT = os.environ.get('COPILOT_HOME') or f'{HOME}/.copilot'
-ROOTS = {'claude': f'{CLAUDE}/projects', 'codex': f'{CODEX}/sessions', 'copilot': f'{COPILOT}/session-state'}
+ANTIGRAVITY = f'{HOME}/.gemini/antigravity-cli/brain'
+CURSOR = f'{HOME}/.cursor/projects'
+ROOTS = {
+	'claude': f'{CLAUDE}/projects',
+	'codex': f'{CODEX}/sessions',
+	'copilot': f'{COPILOT}/session-state',
+	'antigravity': ANTIGRAVITY,
+	'cursor': CURSOR,
+}
 UUID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
 NOISE = ('<system-reminder>', '<local-command-', '<task-notification>')
 
@@ -33,17 +41,23 @@ NOISE = ('<system-reminder>', '<local-command-', '<task-notification>')
 def files(agent=None):
 	"""Yield (agent, session id, path) for every transcript file, newest first."""
 	out = []
+	pats = {
+		'claude': '**/*.jsonl',
+		'codex': '**/rollout-*.jsonl',
+		'copilot': '*/events.jsonl',
+		'antigravity': '*/.system_generated/logs/transcript.jsonl',
+		'cursor': '*/agent-transcripts/*/*.jsonl',
+	}
 	for a, root in ROOTS.items():
 		if agent and a != agent:
 			continue
-		pat = {'claude': '**/*.jsonl', 'codex': '**/rollout-*.jsonl', 'copilot': '*/events.jsonl'}[a]
-		for p in glob.glob(f'{root}/{pat}', recursive=True):
+		for p in glob.glob(f'{root}/{pats[a]}', recursive=True):
 			# Claude subagents live in <session>/subagents/; they count as part of that session.
 			ids = UUID.findall(p)
 			if a == 'claude' and ids and '/memory/' not in p:
 				out.append((a, ids[0], p))
 			elif a != 'claude' and ids:
-				out.append((a, ids[-1] if a == 'codex' else ids[0], p))
+				out.append((a, ids[-1] if a in ('codex', 'cursor') else ids[0], p))
 	out.sort(key=lambda x: os.path.getmtime(x[2]), reverse=True)
 	return out
 
@@ -60,7 +74,19 @@ def text_of(c):
 
 def events(agent, path):
 	"""Yield dicts: t (ISO time), role, text, and for tool calls name + input. 'cwd' events carry the folder."""
-	parse, last = (claude_ev if agent == 'claude' else codex_ev if agent == 'codex' else copilot_ev), ''
+	parsers = {
+		'claude': claude_ev,
+		'codex': codex_ev,
+		'copilot': copilot_ev,
+		'antigravity': agy_ev,
+		'cursor': cursor_ev,
+	}
+	parse, last = parsers[agent], ''
+	if agent == 'cursor':
+		m = re.search(r'/\.cursor/projects/([^/]+)/', path)
+		if m:
+			slug = '/' + m.group(1).replace('-', '/')
+			yield {'t': '', 'role': 'cwd', 'text': slug}
 	with open(path, errors='replace') as f:
 		for line in f:
 			try:
@@ -137,9 +163,58 @@ def copilot_ev(d):
 		yield {'t': t, 'role': 'result', 'text': text_of((data.get('result') or {}).get('content'))}
 
 
+def agy_ev(d):
+	t, kind = d.get('created_at', ''), d.get('type')
+	if kind == 'USER_INPUT':
+		txt = re.sub(r'</?USER_REQUEST>\s*', '', str(d.get('content', ''))).strip()
+		if txt:
+			yield {'t': t, 'role': 'user', 'text': txt}
+	elif kind == 'PLANNER_RESPONSE':
+		if d.get('content'):
+			yield {'t': t, 'role': 'assistant', 'text': str(d['content'])}
+		for tc in d.get('tool_calls') or []:
+			if isinstance(tc, dict):
+				yield {'t': t, 'role': 'tool', 'name': tc.get('name'), 'input': tc.get('args') or {}}
+	elif kind == 'GENERIC' and d.get('content'):
+		yield {'t': t, 'role': 'result', 'text': str(d['content'])}
+
+
+def cursor_ev(d):
+	role = d.get('role')
+	content = (d.get('message') or {}).get('content') or []
+	if isinstance(content, str):
+		content = [{'type': 'text', 'text': content}]
+	if role == 'user':
+		for c in content:
+			if isinstance(c, dict) and c.get('type') == 'text':
+				txt = re.sub(r'<timestamp>.*?</timestamp>\s*', '', c.get('text', ''), flags=re.DOTALL)
+				txt = re.sub(r'</?user_query>\s*', '', txt).strip()
+				if txt:
+					yield {'t': '', 'role': 'user', 'text': txt}
+			elif isinstance(c, dict) and c.get('type') == 'tool_result':
+				yield {'t': '', 'role': 'result', 'text': text_of(c.get('content'))}
+	elif role == 'assistant':
+		for c in content:
+			if not isinstance(c, dict):
+				continue
+			if c.get('type') == 'text' and c.get('text'):
+				yield {'t': '', 'role': 'assistant', 'text': c['text']}
+			elif c.get('type') == 'tool_use':
+				yield {'t': '', 'role': 'tool', 'name': c.get('name'), 'input': c.get('input') or {}}
+
+
 def tool_line(e):
 	i = e['input'] if isinstance(e['input'], dict) else {'input': e['input']}
-	main = i.get('command') or i.get('cmd') or i.get('file_path') or i.get('path') or i.get('input') or i
+	main = (
+		i.get('command')
+		or i.get('CommandLine')
+		or i.get('cmd')
+		or i.get('file_path')
+		or i.get('Path')
+		or i.get('path')
+		or i.get('input')
+		or i
+	)
 	return main if isinstance(main, str) else json.dumps(main, ensure_ascii=False)
 
 
@@ -282,7 +357,7 @@ def main():
 	)
 	ap.epilog = __doc__.split('\n', 2)[2]
 	sp = ap.add_subparsers(dest='cmd', required=True)
-	agents = ['claude', 'codex', 'copilot']
+	agents = ['claude', 'codex', 'copilot', 'antigravity', 'cursor']
 	p = sp.add_parser('sessions')
 	p.add_argument('-a', '--agent', choices=agents)
 	p.add_argument('-p', '--proj')
