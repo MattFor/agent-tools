@@ -12,10 +12,10 @@ person can use them alike.
 
 | Tool            | Replaces                                                                                                                                                                               |
 | --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `subst`         | Python `read / assert count == 1 / replace / write` heredocs: SEARCH/REPLACE blocks on stdin, several files per call, all-or-nothing, usable over ssh.                                 |
-| `transcript`    | Ad-hoc parsing of Claude Code, Codex and Copilot CLI session logs: find, list, show, recover tool calls.                                                                               |
+| `subst`         | Python `read / assert count == 1 / replace / write` heredocs: SEARCH/REPLACE blocks on stdin, several files per call, a `...` line for a long range, all-or-nothing, usable over ssh.  |
+| `transcript`    | Ad-hoc parsing of Claude Code, Codex, Copilot, Antigravity and Cursor CLI session logs: find, list, show, recover tool calls.                                                          |
 | `on`            | Hand-typed ssh lines to your other machines: run, copy with hash check, run everywhere, borrow the desktop session.                                                                    |
-| `waitfor`       | `until …; do sleep` loops: HTTP, port, process, log line, file, GitHub Actions run, any command.                                                                                       |
+| `waitfor`       | `until …; do sleep` loops: HTTP, port, process, log line, file, GitHub Actions run, any command or shell string.                                                                       |
 | `tui`           | Driving a TUI in a private tmux server: start, keys, type, wait for text, screen, stop.                                                                                                |
 | `xlab`          | Xvfb + window manager + xdotool + ImageMagick sequences for GUI tests on a private display, sound to a null sink.                                                                      |
 | `webshot`       | Hand-written CDP drivers: screenshot, click, type, evaluate JS; always reports status, console errors and page exceptions.                                                             |

@@ -5,9 +5,10 @@
 
 DIR defaults to the git toplevel of the cwd (else the cwd). Toolchains come from marker files in DIR:
 Cargo.toml (cargo fmt, clippy, test), Python (ruff, basedpyright when configured, pytest or unittest),
-package.json (its lint/typecheck/test scripts via the lockfile's package manager, local prettier),
+package.json (its lint/typecheck/test scripts via the lockfile's package manager), a prettier config (prettier),
 shell scripts (shellcheck, shfmt -d), .clang-format (clang-format), stylua.toml, .github/workflows (actionlint).
-Tools are looked up on PATH, then in nvim's mason bin, then via uvx (ruff, basedpyright only); a missing tool is a skipped step.
+Tools are looked up in node_modules/.bin, on PATH, then in nvim's mason bin, then via uvx (ruff, basedpyright only);
+a missing tool is a skipped step.
 
 Steps run one after another under nice, from DIR: "ok   NAME  (1.2s)", "FAIL NAME  (1.2s)" plus the last 30 lines of
 its output, "skip NAME  (why)". -v prints every step's full output. --fix runs the fixing variants of formatters and
@@ -34,8 +35,8 @@ SHEBANG = re.compile(rb'#!\s*(?:\S*/)?(?:env\s+(?:-S\s+)?)?(?:ba)?sh\b')
 
 
 def find(tool):
-	"""argv prefix that runs tool: PATH, then mason's bin, then uvx for the Python tools; None if absent."""
-	if path := shutil.which(tool) or shutil.which(tool, path=MASON):
+	"""argv prefix that runs tool: node_modules, PATH, mason's bin, then uvx for the Python tools; None if absent."""
+	if path := shutil.which(tool, path='node_modules/.bin') or shutil.which(tool) or shutil.which(tool, path=MASON):
 		return [path]
 	return ['uvx', tool] if tool in ('ruff', 'basedpyright') and shutil.which('uvx') else None
 
@@ -130,8 +131,9 @@ def plan():
 			# npm init's placeholder test script always fails.
 			if script in scripts and 'no test specified' not in scripts[script]:
 				steps.append(step(pm, ['run', script], kind))
-		if glob.glob('.prettierrc*') or glob.glob('prettier.config.*') or 'prettier' in pkg:
-			steps.append(step('node_modules/.bin/prettier', ['--check', '.'], fix=['--write', '.']))
+	# Not only for Node projects: a repo with a prettier config has its Markdown and YAML checked in CI too.
+	if glob.glob('.prettierrc*') or glob.glob('prettier.config.*') or 'prettier' in pkg:
+		steps.append(step('prettier', ['--check', '.'], fix=['--write', '.']))
 	shell = [f for f in files if is_shell(f)]
 	if shell:
 		steps += [step('shellcheck', [], files=shell), step('shfmt', ['-d'], fix=['-w'], files=shell)]

@@ -9,7 +9,7 @@
 	waitfor ... file PATH                          until it exists and is non-empty
 	waitfor ... ci [-R OWNER/REPO] [SHA]           GitHub Actions runs for SHA (default HEAD, or the newest commit of -R): wait for all to finish,
 	                                               print "CONCLUSION URL WORKFLOW" per run, failed logs' tails
-	waitfor ... -- CMD...                          until CMD exits 0
+	waitfor ... -- CMD...                          until CMD exits 0; one argument is a shell string: -- 'ls DIR | grep -q .'
 
 -t is the timeout in seconds, -i the pause between checks. Exit 0 when met (one line: what, after how long),
 124 on timeout (one line: the last state seen), 1 when a ci run did not succeed, 2 on usage/setup errors.
@@ -156,15 +156,22 @@ def file(path):
 
 
 def command(cmd):
+	# One argument is a shell string, so a pipe needs no `sh -c` wrapper.
+	shell = len(cmd) == 1
+	cmd, shown = (['sh', '-c', cmd[0]], cmd[0]) if shell else (cmd, shlex.join(cmd))
+
 	def check(left):
 		try:
 			r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=left, check=False)
 		except subprocess.TimeoutExpired:
-			return False, f'{cmd[0]} still running when time ran out'
+			return False, f'{shown} still running when time ran out'
 		except OSError as e:
 			die(e)
 		out = (r.stdout + r.stderr).strip().split('\n')[-1]
-		return r.returncode == 0, f'{shlex.join(cmd)} exited {r.returncode}' + (f': {out[:200]}' if out else '')
+		# The shell's "command not found" will not get better by waiting.
+		if shell and r.returncode == 127:
+			die(out or f'{shown}: command not found')
+		return r.returncode == 0, f'{shown} exited {r.returncode}' + (f': {out[:200]}' if out else '')
 
 	return check
 

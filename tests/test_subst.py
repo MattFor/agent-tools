@@ -41,6 +41,25 @@ class Subst(unittest.TestCase):
 		self.assertIn('nothing written', bad.stderr)
 		self.assertEqual(self.read(self.a), '1\n\ttwo\nthree\n')
 
+	def test_path_line_stays_for_later_blocks(self):
+		r = self.run_subst(block('one', '1', self.a) + block('three', '3') + block('y', 'z', self.b))
+		self.assertEqual(r.returncode, 0, r.stderr)
+		self.assertEqual(self.read(self.a), '1\n\ttwo\n3\n')
+		self.assertEqual(self.read(self.b), 'x\nx\nz\n')
+		self.assertIn('No such file', self.run_subst(block('1', 'one', self.a) + block('3', 'three', 'nope')).stderr)
+
+	def test_range(self):
+		with open(self.a, 'w') as f:
+			f.write('def f():\n\ta = 1\n\t...\n\treturn a\n\ndef g():\n\treturn 2\n')
+		r = self.run_subst(block('def f():\n...\n\treturn a', 'def f():\n\treturn 1'), self.a)
+		self.assertEqual(r.returncode, 0, r.stderr)
+		self.assertEqual(self.read(self.a), 'def f():\n\treturn 1\n\ndef g():\n\treturn 2\n')
+		# An indented "..." is code, a start found twice or a missing end writes nothing.
+		self.assertIn('not found', self.run_subst(block('def g():\n\t...\n\treturn 2', 'x'), self.a).stderr)
+		self.assertIn('range start found 2 times', self.run_subst(block('def \n...\n\treturn 2', 'x'), self.a).stderr)
+		self.assertIn('range end not found', self.run_subst(block('def g():\n...\nnope', 'x'), self.a).stderr)
+		self.assertEqual(self.read(self.a), 'def f():\n\treturn 1\n\ndef g():\n\treturn 2\n')
+
 	def test_ambiguous_and_all(self):
 		r = self.run_subst(block('x', 'w'), self.b)
 		self.assertIn('found 2 times', r.stderr)

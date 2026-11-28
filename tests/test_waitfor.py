@@ -64,6 +64,13 @@ class Waitfor(unittest.TestCase):
 		later(0.4, write, q, 'y')
 		r = self.run_waitfor('-t', '5', '-i', '0.1', '--', 'sh', '-c', f'test -s {q}')
 		self.assertEqual(r.returncode, 0, r.stderr)
+		# One argument is a shell string.
+		r = self.run_waitfor('-t', '5', '-i', '0.1', '--', f'cat {q} | grep -q y')
+		self.assertEqual(r.returncode, 0, r.stderr)
+		r = self.run_waitfor('-t', '0.3', '-i', '0.1', '--', f'cat {q} | grep -q nope')
+		self.assertEqual(r.returncode, 124)
+		self.assertIn('grep -q nope exited 1', r.stderr)
+		self.assertEqual(self.run_waitfor('-t', '5', '--', 'no-such-command-xyz').returncode, 2)
 
 	def test_log(self):
 		p = os.path.join(self.d, 'log')

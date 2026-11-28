@@ -32,6 +32,14 @@ class On(unittest.TestCase):
 		self.assertIn('alpha', r.stdout)
 		self.assertIn('piped', r.stdout)
 
+	def test_local_bin_is_on_path(self):
+		tool = os.path.join(self.d, 'beta', '.local', 'bin', 'hello')
+		os.makedirs(os.path.dirname(tool))
+		with open(tool, 'w') as f:
+			f.write('#!/bin/sh\necho from-local-bin\n')
+		os.chmod(tool, 0o755)
+		self.assertIn('from-local-bin', self.on('beta', 'hello').stdout)
+
 	def test_put_and_get(self):
 		src = os.path.join(self.d, 'file.txt')
 		with open(src, 'w') as f:

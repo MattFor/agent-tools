@@ -116,6 +116,13 @@ class Check(unittest.TestCase):
 		self.assertEqual(len(r.stdout.splitlines()), 2)
 		self.assertIn('    all good', r.stdout)
 
+	def test_prettier_without_package_json(self):
+		root = self.repo('docs', {'.prettierrc.json': '{}', 'README.md': '# x\n'})
+		self.assertIn('skip prettier --check .  (not installed)', self.run_check(root, env=self.stubbed()).stdout)
+		self.stub('prettier', 'echo "$@"')
+		r = self.run_check(root, '-v', env=self.stubbed())
+		self.assertRegex(r.stdout, r'(?m)^ok   prettier --check \.  \(\d+\.\ds\)\n    --check \.$')
+
 	def test_only_test_runs_unittest(self):
 		root = self.repo(
 			'py',

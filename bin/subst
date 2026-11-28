@@ -9,23 +9,28 @@
 	>>>>>>> REPLACE
 	EOF
 
-A line naming a file directly above a block switches to that file, so one call can edit several.
+A line naming a file directly above a block switches to that file for it and the blocks after it,
+so one call can edit several.
 SEARCH is exact text and may be part of a line. Each SEARCH must match exactly once (-a: at least
-once, all replaced). If any block fails, nothing is written. -n prints the diff without writing.
+once, all replaced). A SEARCH line of only "..." stands for everything between the lines above it
+(which must match once) and the next match of the lines below it, so a long range is replaced without
+retyping it. If any block fails, nothing is written. -n prints the diff without writing.
 """
 
 import argparse
 import difflib
 import os
+import re
 import sys
 import tempfile
 
 START, MID, END = '<<<<<<< SEARCH', '=======', '>>>>>>> REPLACE'
+RANGE = re.compile(r'\r?\n\.\.\.\r?\n')
 
 
 def parse(text, default):
 	"""Return [(file, old, new, line_no)]."""
-	blocks, lines, i, last = [], text.splitlines(keepends=True), 0, None
+	blocks, lines, i, last, path = [], text.splitlines(keepends=True), 0, None, default
 	while i < len(lines):
 		if lines[i].rstrip('\r\n') != START:
 			if lines[i].strip():
@@ -45,7 +50,8 @@ def parse(text, default):
 			sys.exit(f'subst: block at line {start} has no {END}')
 		i += 1
 		# With a default FILE, a line above only switches files when it names an existing one.
-		path = last if last and (default is None or os.path.isfile(last)) else default
+		if last and (default is None or os.path.isfile(last)):
+			path = last
 		if path is None:
 			sys.exit(f'subst: block at line {start}: no file (give FILE or put the path above the block)')
 		blocks.append((path, ''.join(old), ''.join(new), start))
@@ -67,9 +73,19 @@ def hint(text, old):
 	return ''
 
 
+def span(text, head, tail):
+	"""(start, end) of head, anything, tail in text, or why not; head must be there once."""
+	n = text.count(head)
+	if n != 1:
+		return f'range start {"not found" + hint(text, head) if n == 0 else f"found {n} times (add context)"}'
+	start = text.index(head)
+	end = text.find(tail, start + len(head))
+	return (start, end + len(tail)) if end >= 0 else 'range end not found after its start' + hint(text, tail)
+
+
 def main():
 	ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
-	ap.add_argument('file', nargs='?', help='default file for blocks with no path line above them')
+	ap.add_argument('file', nargs='?', help='file for the blocks before the first path line')
 	ap.add_argument('-n', '--dry-run', action='store_true', help='print the diff, write nothing')
 	ap.add_argument('-a', '--all', action='store_true', help='replace every occurrence (at least one)')
 	args = ap.parse_args()
@@ -99,6 +115,16 @@ def main():
 			eol = '\r\n' if old.endswith('\r\n') else '\n'
 			old, new = old.removesuffix(eol), new.removesuffix(eol)
 			n = text.count(old)
+		# Literal text wins; only then is a "..." line a range.
+		parts = RANGE.split(old, maxsplit=1)
+		if n == 0 and len(parts) == 2 and parts[0].strip() and parts[1].strip():
+			at = span(text, *parts)
+			if isinstance(at, str):
+				errors.append(f'{path}: block at line {line}: SEARCH {at}')
+				continue
+			texts[path] = text[: at[0]] + new + text[at[1] :]
+			counts[path] = counts.get(path, 0) + 1
+			continue
 		if n == 0 or (n > 1 and not args.all):
 			why = 'not found' + hint(text, old) if n == 0 else f'found {n} times (add context, or -a)'
 			errors.append(f'{path}: block at line {line}: SEARCH {why}')

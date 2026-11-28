@@ -2,13 +2,14 @@
 """on: run commands and copy files on your other machines, one way for every host.
 
 	on HOST [-t SECS] [-d] CMD...      run CMD there (one shell string); stdin and the exit code pass through
-	on HOST put SRC... DEST            copy files/folders there (tar over the same connection), print their sha256
-	on HOST get SRC... DEST            copy from there into local DEST
+	on HOST put SRC... DEST            copy files/folders into folder DEST there (tar over the same connection), print their sha256
+	on HOST get SRC... DEST            copy from there into local folder DEST
 	on all|H1,H2 [-t SECS] CMD...      run on several at once; every line prefixed "host: "
 	on -l                              list hosts
 
 -d imports DISPLAY, DBUS_SESSION_BUS_ADDRESS and XAUTHORITY from the host's desktop session first. A host that
-is this machine runs locally. Hosts come from $ON_HOSTS or ~/.config/on/hosts, one per line:
+is this machine runs locally. On another host ~/.local/bin comes first on PATH, so tools linked there are found
+although ssh skips the profile. Hosts come from $ON_HOSTS or ~/.config/on/hosts, one per line:
 
 	pc,desktop    ssh -o BatchMode=yes -o ConnectTimeout=15 me@desktop
 	phone         ssh -o BatchMode=yes -p 8022 "$(tailscale ip -4 phone)"
@@ -57,7 +58,8 @@ def hosts():
 def argv(h, cmd):
 	if h['local']:
 		return ['sh', '-c', cmd]
-	return ['sh', '-c', h['prefix'] + ' "$1"', 'on', cmd]
+	# A command over ssh gets no profile, so user-installed tools would not be found.
+	return ['sh', '-c', h['prefix'] + ' "$1"', 'on', 'export PATH="$HOME/.local/bin:$PATH"; ' + cmd]
 
 
 def remote_path(p):
