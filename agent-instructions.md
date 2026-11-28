@@ -6,23 +6,22 @@ Use these instead of writing the same heredoc, loop or ssh line again. Each has 
   `<<<<<<< SEARCH` / `=======` / `>>>>>>> REPLACE` blocks on stdin; a path line above a block picks the
   file for it and the blocks after it. SEARCH is exact text (may be part of a line) and must match once
   (`-a`: every match); a SEARCH line of only `...` skips to the lines below it, so a long range is replaced
-  without retyping it. One failing block writes nothing; `-n` shows the diff. Not a Python `s.replace()` or
-  `s[:a] + new + s[b:]` heredoc, nor a long `sed -i 's/…/…/'`.
-- **Past sessions** (Claude Code, Codex, Copilot, Antigravity, Cursor; not Vibe): `transcript find TERM… [--role user|assistant|tool|result] [-a codex] [-p FOLDER] [--since DATE]`,
+  without retyping it. One failing block writes nothing; `-n` shows the diff. Not a Python replace or slice
+  heredoc, nor a long `sed -i`.
+- **Past sessions** (Claude Code, Codex, Copilot, Antigravity, Cursor, Vibe): `transcript find TERM… [--role user|assistant|tool|result] [-a codex] [-p FOLDER] [--since DATE]`,
   `transcript sessions`, `transcript show ID`, `transcript tools ID --grep RE --full` (recover a command as it was run).
-- **Other machines**: `on HOST [-t SECS] 'cmd'` (stdin and exit code pass through; `~/.local/bin` is on PATH
-  there), `on HOST put SRC… DIR` / `get` (prints sha256 vs local), `on all 'cmd'`, `-d` for the desktop's
-  DISPLAY/DBUS, `on -l` lists hosts.
+- **Other machines**: `on HOST [-t SECS] 'cmd'` (stdin and exit code pass through), `on HOST put SRC… DIR` /
+  `get` (prints sha256 vs local), `on all 'cmd'`, `-d` for the desktop's DISPLAY/DBUS, `on -l` lists hosts.
 - **Waiting**: `waitfor [-t SECS] http URL | port N | proc PAT | gone PID|PAT | log FILE RE | file PATH | ci | -- CMD`
-  (one argument after `--` is a shell string: `-- 'ls DIR | grep -q .'`). Exit 124 on timeout. Never a
-  hand-written `until …; sleep` loop, `sleep N; cmd` or `time.sleep`.
+  (`-- 'a | b'`: one argument is a shell string). Exit 124 on timeout. Never a hand-written
+  `until …; sleep` loop, `sleep N; cmd` or `time.sleep`.
 - **TUIs** in a private tmux: `tui start NAME -- CMD`, `tui keys NAME Down Enter`, `tui type NAME text`,
   `tui wait NAME RE`, `tui screen NAME`, `tui stop NAME`.
 - **GUI apps** on a private X display: `eval "$(xlab up 1280x800)"` (also routes sound to a null sink), start
   the app, `xlab win PATTERN`, `xlab input -w PATTERN click X Y type text key Return`,
   `xlab shot -w PATTERN --crop WxH+X+Y out.png`, `xlab down`.
 - **Web pages**: `webshot URL out.png [--size WxH] [--full] [--mobile] [--dark] [--wait MS]
-[--wait-for CSS] [--click CSS] [--type CSS TEXT] [--timeout S]` (steps run in the order given),
+[--wait-for CSS] [--click CSS] [--type CSS TEXT] [--timeout S]`,
   `webshot URL --eval 'JS'`; always reports status, console errors and page exceptions.
 - **Lint and test a repo**: `check [--fix] [--only lint|test]` finds the toolchains (Rust, Python, JS, shell,
   C/C++, Lua, workflows) and runs their format, lint and test steps: one `ok`/`FAIL`/`skip` line each, failure
@@ -44,5 +43,5 @@ Use these instead of writing the same heredoc, loop or ssh line again. Each has 
   `montage a.png b.png -tile 2x -geometry +4+4 out.png`; difference `magick compare -metric AE a.png b.png null:`.
 - **Minified or huge one-line files**: `grep -oP '.{0,200}\Qneedle\E.{0,400}' FILE`.
 - **Killing by pattern**: `pkill -f '[s]erver.py'` (bracket one letter); a bare pattern matches the shell
-  running the command and kills it too, and so does a bracketed one when the same words stand anywhere else
-  in the call: kill in a call of its own.
+  running the command and kills it too, and so does a bracketed one when the same words stand elsewhere in
+  the call: kill in a call of its own.
