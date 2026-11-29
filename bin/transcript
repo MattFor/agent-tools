@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""transcript: search and read past Claude Code, Codex, Copilot, Antigravity and Cursor CLI sessions.
+"""transcript: search and read past Claude Code, Codex, Copilot, Antigravity, Cursor and Vibe CLI sessions.
 
 	transcript sessions [-a AGENT] [-p PROJ] [-n 20]          newest first: date, agent, id, folder, first prompt
 	transcript find TERM... [-r] [--role R] [--since DATE] [-a AGENT] [-p PROJ] [-n 30]
@@ -8,8 +8,9 @@
 	transcript tools ID [--name NAME] [--grep RE] [--full]     its tool calls with their inputs
 
 ID is a session id or a unique prefix of one. Roles: user, assistant, tool (a call), result (its output).
-AGENT: claude, codex, copilot, antigravity, cursor. PROJ matches the session's folder (substring). The calling
-Claude Code session is left out of find (--self keeps it). Locations follow CLAUDE_CONFIG_DIR, CODEX_HOME and COPILOT_HOME.
+AGENT: claude, codex, copilot, antigravity, cursor, vibe. PROJ matches the session's folder (substring). The calling
+Claude Code session is left out of find (--self keeps it). Locations follow CLAUDE_CONFIG_DIR, CODEX_HOME, COPILOT_HOME
+and VIBE_HOME.
 """
 
 import argparse
@@ -20,6 +21,7 @@ import re
 import shutil
 import subprocess
 import sys
+from datetime import datetime, UTC
 
 HOME = os.path.expanduser('~')
 CLAUDE = os.environ.get('CLAUDE_CONFIG_DIR') or f'{HOME}/.claude'
@@ -27,12 +29,14 @@ CODEX = os.environ.get('CODEX_HOME') or f'{HOME}/.codex'
 COPILOT = os.environ.get('COPILOT_HOME') or f'{HOME}/.copilot'
 ANTIGRAVITY = f'{HOME}/.gemini/antigravity-cli/brain'
 CURSOR = f'{HOME}/.cursor/projects'
+VIBE = os.environ.get('VIBE_HOME') or f'{HOME}/.vibe'
 ROOTS = {
 	'claude': f'{CLAUDE}/projects',
 	'codex': f'{CODEX}/sessions',
 	'copilot': f'{COPILOT}/session-state',
 	'antigravity': ANTIGRAVITY,
 	'cursor': CURSOR,
+	'vibe': f'{VIBE}/logs/session/unified',
 }
 UUID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
 NOISE = ('<system-reminder>', '<local-command-', '<task-notification>')
@@ -47,6 +51,8 @@ def files(agent=None):
 		'copilot': '*/events.jsonl',
 		'antigravity': '*/.system_generated/logs/transcript.jsonl',
 		'cursor': '*/agent-transcripts/*/*.jsonl',
+		# A Vibe session is a folder; CURRENT names its newest snapshot.
+		'vibe': '*/CURRENT',
 	}
 	for a, root in ROOTS.items():
 		if agent and a != agent:
@@ -81,6 +87,9 @@ def events(agent, path):
 		'antigravity': agy_ev,
 		'cursor': cursor_ev,
 	}
+	if agent == 'vibe':
+		yield from vibe_ev(path)
+		return
 	parse, last = parsers[agent], ''
 	if agent == 'cursor':
 		m = re.search(r'/\.cursor/projects/([^/]+)/', path)
@@ -203,6 +212,58 @@ def cursor_ev(d):
 				yield {'t': '', 'role': 'tool', 'name': c.get('name'), 'input': c.get('input') or {}}
 
 
+def vibe_ev(path):
+	"""Vibe stores a session as content-addressed chunks, listed in order by the current generation's manifest."""
+	# ponytail: reads the last snapshot only; a turn still running (recovery journal) shows once Vibe settles.
+	d = os.path.dirname(path)
+	try:
+		with open(path) as f:
+			gen = json.load(f)['generation']
+		with open(f'{d}/generations/{gen}/manifest.json') as f:
+			chunks = json.load(f)['projection_state']['chunks']
+	except (OSError, ValueError, KeyError, TypeError):
+		return
+	try:
+		with open(f'{d}/meta.json') as f:
+			meta = json.load(f)
+		cwd, last = (meta.get('environment') or {}).get('working_directory', ''), meta.get('start_time') or ''
+	except (OSError, ValueError, AttributeError):
+		cwd = last = ''
+	if cwd:
+		# Its start time dates a session whose first turn has not been snapshotted yet.
+		yield {'t': last, 'role': 'cwd', 'text': cwd}
+	for h in chunks:
+		try:
+			with open(f'{d}/chunks/{h}.json') as f:
+				entries = json.load(f)
+		except (OSError, ValueError):
+			continue
+		for e in entries if isinstance(entries, list) else []:
+			if not isinstance(e, dict):
+				continue
+			ms = e.get('createdAt')
+			t = last = (
+				datetime.fromtimestamp(ms / 1000, UTC).strftime('%Y-%m-%dT%H:%M:%S.%f')[:-3] + 'Z'
+				if isinstance(ms, (int, float))
+				else last
+			)
+			if e.get('type') == 'message' and e.get('role') in ('user', 'assistant'):
+				txt = text_of(e.get('content'))
+				if txt:
+					yield {'t': t, 'role': e['role'], 'text': txt}
+			elif e.get('type') == 'effect':
+				det = e.get('detail') or {}
+				yield {
+					't': t,
+					'role': 'tool',
+					'name': det.get('toolName') or e.get('title'),
+					'input': det.get('input') or {},
+				}
+				out = (e.get('state') or {}).get('outputText')
+				if out:
+					yield {'t': t, 'role': 'result', 'text': str(out)}
+
+
 def tool_line(e):
 	i = e['input'] if isinstance(e['input'], dict) else {'input': e['input']}
 	main = (
@@ -260,9 +321,13 @@ def candidates(terms, regex, agent):
 	if not roots:
 		return []
 	r = subprocess.run(
-		['grep', '-rlFi', '--include=*.jsonl', terms[0], *roots], capture_output=True, text=True, check=False
+		['grep', '-rlFi', '--include=*.jsonl', '--include=*.json', terms[0], *roots],
+		capture_output=True,
+		text=True,
+		check=False,
 	)
-	keep = set(r.stdout.splitlines())
+	# Vibe's text sits in chunk files beside the session's CURRENT.
+	keep = {re.sub(r'/chunks/[^/]+\.json$', '/CURRENT', p) for p in r.stdout.splitlines()}
 	return [f for f in all_files if f[2] in keep]
 
 
@@ -357,7 +422,7 @@ def main():
 	)
 	ap.epilog = __doc__.split('\n', 2)[2]
 	sp = ap.add_subparsers(dest='cmd', required=True)
-	agents = ['claude', 'codex', 'copilot', 'antigravity', 'cursor']
+	agents = ['claude', 'codex', 'copilot', 'antigravity', 'cursor', 'vibe']
 	p = sp.add_parser('sessions')
 	p.add_argument('-a', '--agent', choices=agents)
 	p.add_argument('-p', '--proj')

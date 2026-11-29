@@ -13,7 +13,7 @@ person can use them alike.
 | Tool            | Replaces                                                                                                                                                                               |
 | --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `subst`         | Python `read / assert count == 1 / replace / write` heredocs: SEARCH/REPLACE blocks on stdin, several files per call, a `...` line for a long range, all-or-nothing, usable over ssh.  |
-| `transcript`    | Ad-hoc parsing of Claude Code, Codex, Copilot, Antigravity and Cursor CLI session logs: find, list, show, recover tool calls.                                                          |
+| `transcript`    | Ad-hoc parsing of Claude Code, Codex, Copilot, Antigravity, Cursor and Vibe CLI session logs: find, list, show, recover tool calls.                                                    |
 | `on`            | Hand-typed ssh lines to your other machines: run, copy with hash check, run everywhere, borrow the desktop session.                                                                    |
 | `waitfor`       | `until …; do sleep` loops: HTTP, port, process, log line, file, GitHub Actions run, any command or shell string.                                                                       |
 | `tui`           | Driving a TUI in a private tmux server: start, keys, type, wait for text, screen, stop.                                                                                                |

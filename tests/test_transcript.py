@@ -9,6 +9,13 @@ BIN = os.path.join(os.path.dirname(__file__), '..', 'bin', 'transcript')
 SID = '11111111-2222-3333-4444-555555555555'
 CODEX_SID = '01a1e138-2dbd-7971-b4cd-b00000000001'
 COPILOT_SID = '95c8e34d-86ff-4f59-8ceb-b5d1a816a3e2'
+VIBE_SID = '1e846c53-71bc-d220-787d-27387bbd2358'
+
+
+def write_json(path, data):
+	os.makedirs(os.path.dirname(path), exist_ok=True)
+	with open(path, 'w') as f:
+		json.dump(data, f)
 
 
 def jsonl(path, rows):
@@ -99,12 +106,50 @@ class Transcript(unittest.TestCase):
 			],
 		)
 
+		# Vibe: CURRENT names a generation, whose manifest lists the history chunks in order.
+		v = f'{d}/vibe/logs/session/unified/{VIBE_SID}'
+		write_json(f'{v}/CURRENT', {'generation': '0000000000000002', 'session_id': VIBE_SID})
+		write_json(
+			f'{v}/meta.json', {'start_time': '2026-11-23T23:11:43+00:00', 'environment': {'working_directory': '/net'}}
+		)
+		write_json(f'{v}/generations/0000000000000002/manifest.json', {'projection_state': {'chunks': ['aa', 'bb']}})
+		write_json(
+			f'{v}/chunks/aa.json',
+			[
+				{
+					'type': 'message',
+					'role': 'user',
+					'createdAt': 1795475534775,
+					'content': [{'type': 'text', 'text': 'check the slow internet'}],
+				},
+				{'type': 'reasoning', 'createdAt': 1795475534780},
+			],
+		)
+		write_json(
+			f'{v}/chunks/bb.json',
+			[
+				{
+					'type': 'message',
+					'role': 'assistant',
+					'createdAt': 1795475653277,
+					'content': [{'type': 'text', 'text': 'Running diagnostics.'}],
+				},
+				{
+					'type': 'effect',
+					'createdAt': 1795475653290,
+					'detail': {'toolName': 'file_system.bash', 'input': {'command': 'ping -c 5 8.8.8.8'}},
+					'state': {'outputText': '5 packets transmitted, 0% loss'},
+				},
+			],
+		)
+
 	def run_t(self, *args):
 		env = {
 			**os.environ,
 			'CLAUDE_CONFIG_DIR': f'{self.d}/claude',
 			'CODEX_HOME': f'{self.d}/codex',
 			'COPILOT_HOME': f'{self.d}/copilot',
+			'VIBE_HOME': f'{self.d}/vibe',
 		}
 		env.pop('CLAUDE_CODE_SESSION_ID', None)
 		return subprocess.run([sys.executable, BIN, *args], capture_output=True, text=True, env=env, check=False)
@@ -124,6 +169,13 @@ class Transcript(unittest.TestCase):
 		self.assertIn('sent 12 files', self.run_t('find', 'sent', '--role', 'result').stdout)
 		self.assertIn('cargo test', self.run_t('find', 'cargo', '-a', 'codex').stdout)
 		self.assertEqual(self.run_t('find', 'nothing-like-this').returncode, 1)
+
+	def test_vibe_sessions(self):
+		self.assertIn('/net  check the slow internet', self.run_t('sessions', '-a', 'vibe').stdout)
+		self.assertIn('2026-11-23 23:12  vibe', self.run_t('find', 'slow', '-a', 'vibe').stdout)
+		self.assertIn('0% loss', self.run_t('find', 'packets', '--role', 'result').stdout)
+		self.assertIn('Running diagnostics.', self.run_t('show', VIBE_SID[:8]).stdout)
+		self.assertIn('--- command\nping -c 5 8.8.8.8', self.run_t('tools', VIBE_SID[:8], '--full').stdout)
 
 	def test_show_and_tools_by_prefix(self):
 		out = self.run_t('show', SID[:8]).stdout
