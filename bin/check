@@ -5,8 +5,9 @@
 
 DIR defaults to the git toplevel of the cwd (else the cwd). Toolchains come from marker files in DIR:
 Cargo.toml (cargo fmt, clippy, test), Python (ruff, basedpyright when configured, pytest or unittest),
-package.json (its lint/typecheck/test scripts via the lockfile's package manager), a prettier config (prettier),
-shell scripts (shellcheck, shfmt -d), .clang-format (clang-format), stylua.toml, .github/workflows (actionlint).
+package.json (its lint/typecheck/test scripts via the lockfile's package manager), a prettier config (prettier,
+Markdown excluded), Markdown files (mdfmt --check, the JetBrains layout), shell scripts (shellcheck, shfmt -d),
+.clang-format (clang-format), stylua.toml, .github/workflows (actionlint).
 Tools are looked up in node_modules/.bin, on PATH, then in nvim's mason bin, then via uvx (ruff, basedpyright only);
 a missing tool is a skipped step.
 
@@ -131,9 +132,12 @@ def plan():
 			# npm init's placeholder test script always fails.
 			if script in scripts and 'no test specified' not in scripts[script]:
 				steps.append(step(pm, ['run', script], kind))
-	# Not only for Node projects: a repo with a prettier config has its Markdown and YAML checked in CI too.
+	# Not only for Node projects: a repo with a prettier config has its YAML and JSON checked too.
+	# Markdown is mdfmt's: prettier and the JetBrains layout disagree on tables.
 	if glob.glob('.prettierrc*') or glob.glob('prettier.config.*') or 'prettier' in pkg:
-		steps.append(step('prettier', ['--check', '.'], fix=['--write', '.']))
+		steps.append(step('prettier', ['--check', '.', '!**/*.md'], fix=['--write', '.', '!**/*.md']))
+	if md := [f for f in files if f.endswith(('.md', '.markdown'))]:
+		steps.append(step('mdfmt', ['--check'], fix=[], files=md))
 	shell = [f for f in files if is_shell(f)]
 	if shell:
 		steps += [step('shellcheck', [], files=shell), step('shfmt', ['-d'], fix=['-w'], files=shell)]

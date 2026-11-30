@@ -108,7 +108,7 @@ class Check(unittest.TestCase):
 		self.assertEqual(r.returncode, 1)
 		self.assertRegex(r.stdout, r'(?m)^FAIL pnpm run lint  \(\d+\.\ds\)\n    lint broke\nok   pnpm run test  \(')
 		# Prettier is never downloaded: no local install is a skipped step.
-		self.assertIn('skip prettier --check .  (not installed)', r.stdout)
+		self.assertIn("skip prettier --check . '!**/*.md'  (not installed)", r.stdout)
 		self.assertNotIn('start', r.stdout)
 		self.assertNotIn('all good', r.stdout)
 		r = self.run_check(root, '--only', 'test', '-v', env=self.stubbed())
@@ -118,10 +118,16 @@ class Check(unittest.TestCase):
 
 	def test_prettier_without_package_json(self):
 		root = self.repo('docs', {'.prettierrc.json': '{}', 'README.md': '# x\n'})
-		self.assertIn('skip prettier --check .  (not installed)', self.run_check(root, env=self.stubbed()).stdout)
+		r = self.run_check(root, env=self.stubbed())
+		self.assertIn("skip prettier --check . '!**/*.md'  (not installed)", r.stdout)
+		self.assertIn('skip mdfmt --check  (not installed)', r.stdout)
 		self.stub('prettier', 'echo "$@"')
+		self.stub('mdfmt', 'echo "$@"')
 		r = self.run_check(root, '-v', env=self.stubbed())
-		self.assertRegex(r.stdout, r'(?m)^ok   prettier --check \.  \(\d+\.\ds\)\n    --check \.$')
+		self.assertRegex(
+			r.stdout, r"(?m)^ok   prettier --check \. '!\*\*/\*\.md'  \(\d+\.\ds\)\n    --check \. !\*\*/\*\.md$"
+		)
+		self.assertRegex(r.stdout, r'(?m)^ok   mdfmt --check  \(\d+\.\ds\)\n    --check README\.md$')
 
 	def test_only_test_runs_unittest(self):
 		root = self.repo(

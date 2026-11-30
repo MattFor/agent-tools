@@ -38,6 +38,10 @@ Use these instead of writing the same heredoc, loop or ssh line again. Each has 
   endpoint rate-limits: call it rarely, and `--watch` never polls faster than every 300 s.
 - **JSON**: `jshape FILE` (or stdin) for the structure, then `jq` (`gh … --jq`) for the values; `jshape --paths`
   for greppable `.a.b[3] = v` lines. Never `python3 -c 'import json…'` to pick a field.
+- **Markdown files**: after writing or editing a `.md` file, run `mdfmt FILE…` (in place; `--check` only lists
+  files that need it). It lays tables out the JetBrains way (padded columns, a dash row across each cell) and puts
+  one blank line around headings, tables, lists, quotes and code. It never wraps or joins paragraph lines. Claude
+  Code runs it by hook.
 - **Notebooks**: `nbdump NB.ipynb [CELLS] [--errors]`.
 - **Images**: `magick in.png -crop WxH+X+Y +repage -scale 200% out.png`; side by side
   `montage a.png b.png -tile 2x -geometry +4+4 out.png`; difference `magick compare -metric AE a.png b.png null:`.

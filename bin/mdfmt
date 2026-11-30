@@ -1,0 +1,269 @@
+#!/usr/bin/env python3
+"""mdfmt: lay out Markdown the way the JetBrains IDE formatter does.
+
+	mdfmt FILE...          format in place, print each file it changed
+	mdfmt --check FILE...  change nothing; list files that need formatting, exit 1 if any
+	mdfmt [-]              stdin to stdout
+	mdfmt --hook [AGENT]   post-tool hook (Claude Code, Codex, Copilot, Antigravity, Vibe): format the .md files a
+	                       write or edit tool call named; prints {} for antigravity
+
+Tables get padded columns and a delimiter row of dashes across each whole cell (|-----|:---:|----:|), with
+the cells aligned as the delimiter says. Headings, tables, lists and block quotes get one blank line around
+them, runs of blank lines become one, and `>quote` becomes `> quote`. Fenced code and YAML front matter are left
+alone. Paragraphs are never wrapped or joined.
+"""
+
+import argparse
+import contextlib
+import json
+import os
+import re
+import sys
+import unicodedata
+
+FENCE = re.compile(r'^ {0,3}(`{3,}|~{3,})')
+HEADING = re.compile(r'^ {0,3}#{1,6}(\s|$)')
+LIST = re.compile(r'^ {0,3}([-+*]|\d{1,9}[.)])(\s|$)')
+QUOTE = re.compile(r'^ {0,3}>')
+DELIM = re.compile(r'^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$')
+PIPE = re.compile(r'(?<!\\)\|')
+THEMATIC = re.compile(r'^ {0,3}([-*_])(\s*\1){2,}\s*$')
+
+
+def width(s):
+	return sum(0 if unicodedata.combining(c) else 2 if unicodedata.east_asian_width(c) in 'WF' else 1 for c in s)
+
+
+def cells(line):
+	parts = [p.strip() for p in PIPE.split(line.strip())]
+	if line.strip().startswith('|'):
+		parts = parts[1:]
+	if len(parts) > 1 and PIPE.search(line.rstrip()[-1:]) and not line.rstrip().endswith('\\|'):
+		parts = parts[:-1]
+	return parts
+
+
+def pad(text, w, align):
+	gap = w - width(text)
+	if align == 'right':
+		return ' ' * gap + text
+	if align == 'center':
+		return ' ' * (gap // 2) + text + ' ' * (gap - gap // 2)
+	return text + ' ' * gap
+
+
+def table(rows, indent):
+	head, delim, body = cells(rows[0]), cells(rows[1]), [cells(r) for r in rows[2:]]
+	n = max(len(head), len(delim), *(len(r) for r in body)) if body else max(len(head), len(delim))
+	grid = [r + [''] * (n - len(r)) for r in [head, *body]]
+	delim += ['-'] * (n - len(delim))
+	align = [
+		'center'
+		if d.startswith(':') and d.endswith(':')
+		else 'right'
+		if d.endswith(':')
+		else 'left'
+		if d.startswith(':')
+		else None
+		for d in delim
+	]
+	w = [max(1, *(width(r[i]) for r in grid)) for i in range(n)]
+
+	def dash(i):
+		a, k = align[i], w[i] + 2
+		return {'center': ':' + '-' * (k - 2) + ':', 'right': '-' * (k - 1) + ':', 'left': ':' + '-' * (k - 1)}.get(
+			a, '-' * k
+		)
+
+	def row(r):
+		return indent + '| ' + ' | '.join(pad(r[i], w[i], align[i]) for i in range(n)) + ' |'
+
+	return [row(grid[0]), indent + '|' + '|'.join(dash(i) for i in range(n)) + '|', *(row(r) for r in grid[1:])]
+
+
+def blocks(lines):
+	"""Yield (kind, lines): kind is front, code, table, heading, quote, list, blank or text."""
+	i = 0
+	if lines and lines[0].strip() == '---':
+		end = next((j for j in range(1, len(lines)) if lines[j].strip() in ('---', '...')), None)
+		if end is not None:
+			yield 'front', lines[: end + 1]
+			i = end + 1
+	while i < len(lines):
+		line = lines[i]
+		m = FENCE.match(line)
+		if m:
+			mark, j = m.group(1), i + 1
+			while j < len(lines) and not re.match(rf'^ {{0,3}}{mark[0]}{{{len(mark)},}}\s*$', lines[j]):
+				j += 1
+			yield 'code', lines[i : j + 1]
+			i = j + 1
+		elif not line.strip():
+			yield 'blank', [line]
+			i += 1
+		elif HEADING.match(line):
+			yield 'heading', [line]
+			i += 1
+		elif (
+			'|' in line
+			and i + 1 < len(lines)
+			and DELIM.match(lines[i + 1])
+			and '-' in lines[i + 1]
+			and len(cells(line)) == len(cells(lines[i + 1]))
+		):
+			j = i + 2
+			while j < len(lines) and lines[j].strip() and PIPE.search(lines[j]) and not FENCE.match(lines[j]):
+				j += 1
+			yield 'table', lines[i:j]
+			i = j
+		elif QUOTE.match(line):
+			j = i + 1
+			while j < len(lines) and QUOTE.match(lines[j]):
+				j += 1
+			yield 'quote', lines[i:j]
+			i = j
+		elif LIST.match(line) and not THEMATIC.match(line):
+			yield 'list', [line]
+			i += 1
+		else:
+			yield 'text', [line]
+			i += 1
+
+
+def fmt(text):
+	lines = text.split('\n')
+	trailing = lines[-1] == ''
+	if trailing:
+		lines.pop()
+	out, prev, blank, marks = (
+		[],
+		None,
+		False,
+		{},
+	)  # prev: kind of the last non-blank block; marks: list marker per indent
+
+	for block_kind, block in blocks(lines):
+		kind, chunk = block_kind, block
+		if kind == 'blank':
+			blank = True
+			continue
+		# text right after a list item, or indented text after a blank, belongs to that item
+		indented = chunk[0].startswith((' ', '\t'))
+		if prev == 'list' and ((kind == 'text' and not blank) or (kind in ('text', 'code') and indented)):
+			kind = 'list'
+		elif kind == 'text' and prev == 'quote' and not blank:
+			kind, chunk = 'quote', ['> ' + chunk[0].lstrip()]  # lazy continuation of the quote above
+		mark = LIST.match(chunk[0]) if kind == 'list' else None
+		if mark:
+			ind, sym = len(chunk[0]) - len(chunk[0].lstrip()), mark.group(1)
+			sym = sym if sym in '-+*' else sym[-1]
+			if prev == 'list' and marks.get(ind, sym) != sym:
+				blank = True  # a new marker starts a new list
+			marks = {k: v for k, v in marks.items() if k < ind} | {ind: sym}
+		elif kind != 'list':
+			marks = {}
+		spaced = (
+			(kind in ('heading', 'table', 'code') or prev == 'code' or (kind == 'quote' and prev != 'quote'))
+			or prev in ('heading', 'table')
+			or (kind == 'list') != (prev == 'list')
+		)
+		if out and (blank or (spaced and prev != 'front')):
+			out.append('')
+		if kind == 'table':
+			chunk = table(chunk, re.match(r'\s*', chunk[0]).group(0))
+		elif kind == 'quote':
+			chunk = [re.sub(r'^( {0,3}>)(?=[^\s>])', r'\1 ', q) for q in chunk]
+		elif kind == 'heading':
+			chunk = [chunk[0].rstrip()]
+		out.extend(chunk)
+		prev, blank = kind, False
+	while out and not out[-1].strip():
+		out.pop()
+	return '\n'.join(out) + ('\n' if trailing or out else '')
+
+
+WRITE_TOOL = re.compile(r'write|edit|replace|create|patch|str_replace|save', re.IGNORECASE)
+PATCH_FILE = re.compile(r'^\*\*\* (?:Add|Update) File: (.+?)\s*$', re.MULTILINE)
+PATH_KEYS = {'file_path', 'filepath', 'path', 'target_file', 'targetfile', 'absolutepath', 'filename', 'file'}
+
+
+def hook_paths(event):
+	"""Markdown files a write or edit tool call names, in any agent's hook payload."""
+	call = event.get('toolCall') if isinstance(event.get('toolCall'), dict) else {}
+	names = (event.get(k) for k in ('tool_name', 'toolName', 'tool', 'name')) if not call else [call.get('name')]
+	name = next((n for n in names if isinstance(n, str)), '')
+	if name and not WRITE_TOOL.search(name) and name.lower() not in ('shell', 'bash', 'exec_command'):
+		return set()
+	found, cwd = set(), event.get('cwd') or os.getcwd()
+
+	def walk(v, key=''):
+		if isinstance(v, dict):
+			for k, x in v.items():
+				walk(x, k)
+		elif isinstance(v, list):
+			for x in v:
+				walk(x, key)
+		elif isinstance(v, str):
+			if v.lstrip().startswith(('{', '[')):
+				with contextlib.suppress(ValueError):
+					walk(json.loads(v), key)  # Copilot sends the tool arguments as a JSON string
+			found.update(PATCH_FILE.findall(v))  # Codex apply_patch
+			if key.lower() in PATH_KEYS:
+				found.add(v)
+
+	for k in ('tool_input', 'toolArgs', 'tool_args', 'args', 'arguments', 'input', 'toolCall', 'params'):
+		if k in event:
+			walk(event[k], k)
+	paths = (os.path.join(cwd, os.path.expanduser(p.strip())) for p in found)
+	return {p for p in paths if p.lower().endswith(('.md', '.markdown')) and os.path.isfile(p)}
+
+
+def run_hook(agent):
+	try:
+		event = json.load(sys.stdin)
+	except ValueError:
+		event = {}
+	for path in hook_paths(event) if isinstance(event, dict) else ():
+		format_file(path, check=False, quiet=True)
+	if agent == 'antigravity':
+		print('{}')
+	return 0
+
+
+def format_file(path, check, quiet=False):
+	with open(path, encoding='utf-8') as f:
+		old = f.read()
+	new = fmt(old)
+	if new == old:
+		return False
+	if not check:
+		with open(path, 'w', encoding='utf-8') as f:
+			f.write(new)
+	if not quiet:
+		print(path)
+	return True
+
+
+def main():
+	p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+	p.add_argument('files', nargs='*')
+	p.add_argument('--check', action='store_true', help='change nothing, exit 1 if a file needs formatting')
+	p.add_argument(
+		'--hook',
+		nargs='?',
+		const='claude',
+		metavar='AGENT',
+		help='read a post-tool hook event on stdin (claude, codex, copilot, antigravity, vibe)',
+	)
+	a = p.parse_args()
+	if a.hook:
+		return run_hook(a.hook)
+	if not a.files or a.files == ['-']:
+		sys.stdout.write(fmt(sys.stdin.read()))
+		return 0
+	changed = [format_file(f, a.check) for f in a.files]
+	return 1 if a.check and any(changed) else 0
+
+
+if __name__ == '__main__':
+	sys.exit(main())
