@@ -60,6 +60,26 @@ class On(unittest.TestCase):
 		self.assertIn('down: unreachable', r.stdout)
 		self.assertEqual(r.returncode, 255)
 
+	def test_agent_socket_falls_back_to_the_keyring(self):
+		import socket
+
+		run = os.path.join(self.d, 'run')
+		os.makedirs(os.path.join(run, 'keyring'), exist_ok=True)
+		sock = os.path.join(run, 'keyring', 'ssh')
+		s = socket.socket(socket.AF_UNIX)
+		s.bind(sock)
+		self.addCleanup(s.close)
+		env = {k: v for k, v in os.environ.items() if k != 'SSH_AUTH_SOCK'}
+		env.update(ON_HOSTS=self.hosts, XDG_RUNTIME_DIR=run)
+
+		def agent():
+			cmd = [sys.executable, BIN, 'alpha', 'echo $SSH_AUTH_SOCK']
+			return subprocess.run(cmd, env=env, capture_output=True, text=True, check=False).stdout.strip()
+
+		self.assertEqual(agent(), sock)
+		env['SSH_AUTH_SOCK'] = self.hosts  # an existing path is kept
+		self.assertEqual(agent(), self.hosts)
+
 	def test_timeout_and_unknown(self):
 		self.assertEqual(self.on('beta', '-t', '0.5', 'sleep 5').returncode, 124)
 		self.assertIn('unknown host', self.on('nope', 'true').stderr)

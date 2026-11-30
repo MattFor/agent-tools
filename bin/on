@@ -22,6 +22,7 @@ import hashlib
 import os
 import shlex
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -145,7 +146,20 @@ def many(targets, cmd, timeout):
 	return max(codes.values(), default=0)
 
 
+def agent_socket():
+	"""A shell with no ssh agent (an ssh login, a timer) uses the desktop keyring's agent when it is there."""
+	if os.path.exists(os.environ.get('SSH_AUTH_SOCK') or '/nonexistent'):
+		return
+	sock = os.path.join(os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}', 'keyring', 'ssh')
+	try:
+		if stat.S_ISSOCK(os.stat(sock).st_mode):
+			os.environ['SSH_AUTH_SOCK'] = sock
+	except OSError:
+		pass
+
+
 def main():
+	agent_socket()
 	args = sys.argv[1:]
 	if not args or args[0] in ('-h', '--help'):
 		print(__doc__)
