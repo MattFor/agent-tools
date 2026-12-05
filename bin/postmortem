@@ -96,8 +96,12 @@ def boots(path):
 
 
 def btime():
-	with open('/proc/stat') as f:
-		return next(int(x.split()[1]) for x in f if x.startswith('btime'))
+	"""This boot's start, or None where /proc/stat is closed (Android)."""
+	try:
+		with open('/proc/stat') as f:
+			return next(int(x.split()[1]) for x in f if x.startswith('btime'))
+	except (OSError, StopIteration):
+		return None
 
 
 def section(name):
@@ -385,12 +389,15 @@ def main():
 	home = pwd.getpwnam(user).pw_dir if user else os.path.expanduser('~')
 	bs = boots(a.wtmp)
 	b = bs[-1 - a.boot] if len(bs) > a.boot else None
+	boot = btime() if a.boot == 1 else None
 	if a.end:
 		end = datetime.fromisoformat(a.end).timestamp()
 	elif b and b['end']:
-		end = min(b['end'], btime()) if a.boot == 1 else b['end']
+		end = min(b['end'], boot) if boot else b['end']
+	elif boot:
+		end = boot
 	elif a.boot == 1:
-		end = btime()
+		sys.exit('postmortem: no wtmp boot record and /proc/stat is closed; give --end TIME')
 	else:
 		sys.exit(f'postmortem: wtmp holds {len(bs)} boots, no boot -{a.boot}')
 	start = end - a.window * 60
@@ -399,7 +406,9 @@ def main():
 	show_lost(lasts, end)
 	shut = show_logs(b, a.boot, b['start'] if b else start, end, home, a.logdir)
 	show_disks(root)
-	tr = shutil.which('transcript')
+	# Beside this file first: sudo's PATH leaves out ~/.local/bin.
+	tr = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'transcript')
+	tr = tr if os.access(tr, os.X_OK) else shutil.which('transcript')
 	if tr:
 		section('sessions')
 		at = datetime.fromtimestamp(end).strftime('%Y-%m-%d %H:%M:%S')

@@ -395,7 +395,7 @@ def cmd_find(a):
 			continue
 		info = None
 		for e in events(agent, path):
-			if e['role'] == 'cwd' or (a.role and e['role'] != a.role) or (a.since and e['t'] < a.since):
+			if e['role'] == 'cwd' or (a.role and e['role'] != a.role) or (a.since and local(e['t']) < a.since):
 				continue
 			s = body(e)
 			if not all(p.search(s) for p in pats) or (sid, e['role'], s) in seen:
