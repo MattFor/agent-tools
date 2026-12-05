@@ -41,18 +41,25 @@ class Postmortem(unittest.TestCase):
 		return subprocess.run(cmd, capture_output=True, text=True, env=env, check=False)
 
 	def test_crash(self):
-		t0, t1, d = self.t0, self.t1, self.d
-		touch(f'{d}/a/last', t1 - 300)
-		touch(f'{d}/a/note.log', t1 - 310, b'line one\nline two\n' * 4 + b'\0' * 40)
-		touch(f'{d}/a/cache.bin', t1 - 305, b'\0' * 1000)
-		touch(f'{d}/b/backup', t1 - 20)
-		svc = f'{utc(t1 - 100)} service still fine\n{utc(t1 + 0.5)} started again\n'
+		t1, d = self.t1, self.d
+		t9 = t1 - 3 * 3600  # the machine died hours before the next boot
+		t0 = t1 - 6 * 3600
+		touch(f'{d}/a/last', t9 - 300)
+		touch(f'{d}/a/note.log', t9 - 310, b'line one\nline two\n' * 4 + b'\0' * 40)
+		touch(f'{d}/a/cache.bin', t9 - 305, b'\0' * 1000)
+		touch(f'{d}/b/backup', t9 - 20)
+		svc = f'{utc(t9 - 100)} service still fine\n{utc(t1 + 0.5)} started again\n'
 		touch(f'{d}/log/svc/current', t1 + 1, svc.encode())
-		spam = ''.join(
-			f'{utc(t1 - 60 + i)} auth.err: elogind[{100 + i}]: elogind is already running\n' for i in range(3)
+		kern = f'{utc(t9 - 280)} kern.err: nvme nvme0: I/O 12 QID 3 timeout, reset controller\n'
+		chatty = ''.join(
+			f'{utc(t9 - 250 + i)} daemon.notice: chatty: peer {chr(97 + i % 26)}{chr(97 + i // 26)} now at 10.0.0.{i}\n'
+			for i in range(45)
 		)
-		touch(f'{d}/log/socklog/everything/current', t1 + 1, spam.encode())
-		touch(f'{d}/home/.xsession-errors.old', t1 - 290, b'app: ok\n' * 8 + b'\0' * 28)
+		spam = ''.join(
+			f'{utc(t9 - 60 + i)} auth.err: elogind[{100 + i}]: elogind is already running\n' for i in range(3)
+		)
+		touch(f'{d}/log/socklog/everything/current', t1 + 1, (kern + chatty + spam).encode())
+		touch(f'{d}/home/.xsession-errors.old', t9 - 290, b'app: ok\n' * 8 + b'\0' * 28)
 		records = [
 			rec(2, t0, 'reboot', '~'),
 			rec(7, t0 + 60, 'me', 'pts/3', 'tmux(1).%4'),
@@ -73,6 +80,9 @@ class Postmortem(unittest.TestCase):
 		self.assertIn('service still fine', out)
 		self.assertNotIn('started again', out, 'a line from the next boot is not shown')
 		self.assertIn('x3 from', out)
+		self.assertIn('before the last write at', out)
+		self.assertIn('kern.err: nvme nvme0', out, 'a kernel line outlives newer notices')
+		self.assertIn('7 older messages left out', out)
 		self.assertIn('.xsession-errors.old: last written', out)
 		self.assertIn('text ending in 28 zero bytes', out)
 

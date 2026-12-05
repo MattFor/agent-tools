@@ -270,20 +270,31 @@ def body(line):
 	return re.sub(r'\b[A-Z][a-z]{2} +\d+ \d\d:\d\d:\d\d ', '', line, count=1)
 
 
+# socklog starts each line with facility.priority.
+LOUD = re.compile(r'kern\.|\w+\.(emerg|alert|crit|err|warn)')
+
+
 def collapsed(rows, end, keep=40):
-	"""Print the last `keep` distinct messages; a message repeated (numbers aside) shows once with a count."""
+	"""Print the last `keep` kernel and warning-or-worse messages, then the last others up to `keep` (at least
+	10). A message repeated (words with digits aside) shows once with a count."""
 	groups = {}
 	for t, line in rows:
 		msg = body(line)
-		k = re.sub(r'\d+', '#', msg)
+		k = re.sub(r'\S*\d\S*', '#', msg)
 		g = groups.setdefault(k, [t, t, 0, msg])
 		g[1], g[2], g[3] = t, g[2] + 1, msg
-	for first, last, n, msg in sorted(groups.values(), key=lambda g: g[1])[-keep:]:
+	gs = sorted(groups.values(), key=lambda g: g[1])
+	loud = [g for g in gs if LOUD.match(g[3])][-keep:]
+	quiet = [g for g in gs if not LOUD.match(g[3])]
+	quiet = quiet[-max(keep - len(loud), 10) :]
+	if len(gs) > len(loud) + len(quiet):
+		print(f'  ({len(gs) - len(loud) - len(quiet)} older messages left out)')
+	for first, last, n, msg in sorted(loud + quiet, key=lambda g: g[1]):
 		span = f' x{n} from {hms(first, end)}' if n > 1 else ''
 		print(f'  {hms(last, end)}{span}  {msg[:220]}')
 
 
-def show_logs(b, n, start, end, home, log):
+def show_logs(b, n, start, end, last, home, log):
 	section('logs')
 	shut = 0
 	services = []
@@ -305,9 +316,11 @@ def show_logs(b, n, start, end, home, log):
 	if os.path.isdir(f'{log}/socklog') and not os.access(f'{log}/socklog', os.R_OK | os.X_OK):
 		shut += 1
 		print('socklog: needs root or the socklog group')
-	rows = log_lines([p for p in syslog if os.access(p, os.R_OK)], end - 900, end)
+	rows = log_lines([p for p in syslog if os.access(p, os.R_OK)], last - 900, end)
 	if rows:
-		print(f'syslog, the 15 minutes before the end ({len(rows)} lines, repeats collapsed):')
+		print(
+			f'syslog, the 15 minutes before the last write at {hms(last, end)} ({len(rows)} lines, repeats collapsed):'
+		)
 		collapsed(rows, end)
 	if shutil.which('journalctl'):
 		r = subprocess.run(['journalctl', f'-b-{n}', '-n', '60', '--no-pager', '-o', 'short-iso'],
@@ -378,7 +391,7 @@ def main():
 	p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 	p.add_argument('-b', '--boot', type=int, default=1, metavar='N', help='boots back (1 = the one before this)')
 	p.add_argument('--end', metavar='TIME', help='end of the window instead of the next boot')
-	p.add_argument('--window', type=int, default=60, metavar='MIN', help='how far back to look for writes')
+	p.add_argument('--window', type=int, metavar='MIN', help='look for writes only this far back (default: whole boot)')
 	p.add_argument('--scan', action='append', metavar='DIR', help='scan only these folders')
 	p.add_argument('--wtmp', default=WTMP, help=argparse.SUPPRESS)
 	p.add_argument('--logdir', default='/var/log', help=argparse.SUPPRESS)
@@ -400,22 +413,26 @@ def main():
 		sys.exit('postmortem: no wtmp boot record and /proc/stat is closed; give --end TIME')
 	else:
 		sys.exit(f'postmortem: wtmp holds {len(bs)} boots, no boot -{a.boot}')
-	start = end - a.window * 60
+	start = b['start'] if b else end - 3600
+	if a.window:
+		start = max(start, end - a.window * 60)
 	show_boot(b, a.boot, end, b['start'] if b else start)
-	lasts = show_writes(scan_targets(home, a.scan), max(start, b['start'] if b else start), end, a.limit)
+	lasts = show_writes(scan_targets(home, a.scan), start, end, a.limit)
 	show_lost(lasts, end)
-	shut = show_logs(b, a.boot, b['start'] if b else start, end, home, a.logdir)
+	# The machine died at its last write, which can be hours before the next boot.
+	last = max(lasts)[0] if lasts else end
+	shut = show_logs(b, a.boot, b['start'] if b else start, end, last, home, a.logdir)
 	show_disks(root)
 	# Beside this file first: sudo's PATH leaves out ~/.local/bin.
 	tr = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'transcript')
 	tr = tr if os.access(tr, os.X_OK) else shutil.which('transcript')
 	if tr:
 		section('sessions')
-		at = datetime.fromtimestamp(end).strftime('%Y-%m-%d %H:%M:%S')
+		at = datetime.fromtimestamp(last).strftime('%Y-%m-%d %H:%M:%S')
 		env = {**os.environ, 'HOME': home}
 		r = subprocess.run([tr, 'sessions', '--at', at, '--within', '90', '-n', '40'], env=env, capture_output=True,
 			text=True, check=False)  # fmt: skip
-		print(r.stdout.rstrip() or 'no agent session written in the 90 minutes before the end')
+		print(r.stdout.rstrip() or f'no agent session active in the 90 minutes before {at}')
 	if not root and (shut or shutil.which('nvme')):
 		me = os.path.realpath(sys.argv[0])
 		print(f'\nroot-only logs (socklog, journal, dmesg, nvme smart-log): sudo {me} -b {a.boot}')

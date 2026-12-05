@@ -73,6 +73,13 @@ def files(agent=None):
 	return out
 
 
+def epoch(t):
+	try:
+		return datetime.fromisoformat(t).timestamp()
+	except (TypeError, ValueError):
+		return 0
+
+
 def local(t):
 	"""An event time (ISO, mostly UTC) as local 'YYYY-MM-DD HH:MM:SS'; unparsable text passes through."""
 	try:
@@ -425,7 +432,10 @@ def cmd_sessions(a):
 			continue
 		seen.add(sid)
 		mtime = os.path.getmtime(path)
-		if until is not None and not until - a.within * 60 <= mtime <= until:
+		if until is not None and mtime > until:
+			# Written since (resumed): its last event before TIME counts.
+			mtime = max((x for e in events(agent, path) if (x := epoch(e['t'])) <= until), default=0)
+		if until is not None and mtime < until - a.within * 60:
 			continue
 		start, cwd, first = session_info(agent, path)
 		if a.proj and a.proj.lower() not in cwd.lower():

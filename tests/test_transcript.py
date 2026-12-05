@@ -188,6 +188,8 @@ class Transcript(unittest.TestCase):
 		self.assertIn('deploy the site', out)
 		self.assertIn('  last ', out)
 		self.assertEqual(self.run_t('sessions', '--at', '2020-01-01 00:00').stdout, '')
+		# Written after TIME, as a resumed session is: its last event before TIME counts.
+		self.assertIn('last 10:00:00', self.run_t('sessions', '--at', '2026-11-20 10:30').stdout)
 
 	def test_find_skips_injected_context(self):
 		out = self.run_t('find', 'deploy', '--role', 'user').stdout
