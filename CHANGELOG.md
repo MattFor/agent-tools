@@ -1,0 +1,20 @@
+# Changelog
+
+## [1.0.0] - 17:56 CET 05-12-2026
+
+### Added
+
+- First release.
+- `subst`: SEARCH/REPLACE edits from stdin, several files per call, `...` ranges, all-or-nothing.
+- `transcript`: lists, searches and shows Claude Code, Codex, Copilot, Antigravity, Cursor, Vibe and Grok sessions, and recovers their tool calls. `sessions --at TIME` lists the sessions written in the hour before a moment. Times are local.
+- `on`: runs commands and copies files on your other machines, one or all.
+- `waitfor`: waits for a URL, port, process, log line, file, GitHub Actions run or any command.
+- `tui`, `xlab` and `webshot`: drive a terminal app, a desktop app on a private display, or a web page.
+- `check`: runs a repo's format, lint and test steps, one line each.
+- `reclaim`: ranks disk space that can be freed safely.
+- `gh-dependabot` and `forge-diff`: bot pull requests, and GitHub against Codeberg mirrors.
+- `claude-usage`: Claude subscription limits with reset times.
+- `jshape`, `mdfmt` and `nbdump`: JSON structure, Markdown tables laid out like JetBrains IDEs, notebook cells and errors.
+- `postmortem`: after a freeze, crash or power-off, shows how the last boot ended, the last write on each disk, files whose data never reached the disk, the logs before the end, and the logins and agent sessions still open.
+
+[1.0.0]: https://github.com/MattFor/agent-tools/releases/tag/v1.0.0
