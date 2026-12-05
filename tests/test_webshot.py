@@ -1,3 +1,4 @@
+import contextlib
 import functools
 import http.server
 import json
@@ -14,6 +15,15 @@ PAGE = """<!doctype html><title>t</title>
 <script>console.error('boom from page')</script>
 <input id="i" value="old"><button id="b" onclick="this.textContent = 'clicked'">click me</button>
 <div style="height: 2000px"></div>
+"""
+# OSC 52 would set the clipboard in tmux; the CR and newline would hide or forge report lines.
+EVIL = r"""<!doctype html><script>console.error('A\u001b]52;c;eA==\u0007B\r\u009bC\nsaved: /fake.png')</script>"""
+# Stands in for a browser whose sandbox cannot start: it fails unless it gets --no-sandbox.
+STUB = """#!/bin/sh
+echo "$*" >> "$STUB_LOG"
+case " $* " in *" --no-sandbox "*) echo 'stub: second start' >&2; exit 1 ;; esac
+echo "$STUB_MSG" >&2
+exit 133
 """
 
 
@@ -37,6 +47,8 @@ class Webshot(unittest.TestCase):
 		cls.d = tempfile.mkdtemp()
 		with open(os.path.join(cls.d, 'index.html'), 'w') as f:
 			f.write(PAGE)
+		with open(os.path.join(cls.d, 'evil.html'), 'w') as f:
+			f.write(EVIL)
 		cls.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), functools.partial(Quiet, directory=cls.d))
 		threading.Thread(target=cls.server.serve_forever, daemon=True).start()
 		cls.url = f'http://127.0.0.1:{cls.server.server_address[1]}/'
@@ -95,6 +107,74 @@ class Webshot(unittest.TestCase):
 		self.assertEqual(r.returncode, 3)
 		self.assertIn('timed out', r.stderr)
 		self.assertEqual(self.run_webshot('--size').returncode, 2)
+
+	def test_control_characters(self):
+		# bytes: text mode would turn a lone CR into a newline and hide it
+		r = subprocess.run(
+			['node', BIN, self.url + 'evil.html', '--eval', r'"a\u009bb\u007fc"'],
+			check=False,
+			capture_output=True,
+			timeout=60,
+		)
+		self.assertEqual(r.returncode, 0, r.stderr)
+		for bad in (b'\x1b', b'\x07', b'\r', '\u009b'.encode(), b'\x7f'):
+			self.assertNotIn(bad, r.stderr + r.stdout)
+		self.assertIn('console error: A␛]52;c;eA==␇B␍?C saved: /fake.png'.encode(), r.stderr)
+		self.assertEqual(json.loads(r.stdout), 'a\x9bb\x7fc', 'escaped, the JSON keeps its value')
+
+
+class Sandbox(unittest.TestCase):
+	"""The browser runs in its sandbox; only a start that fails for want of one is retried without it."""
+
+	@classmethod
+	def setUpClass(cls):
+		if not shutil.which('node'):
+			raise unittest.SkipTest('node not found')
+		cls.d = tempfile.mkdtemp()
+		cls.stub = os.path.join(cls.d, 'browser')
+		with open(cls.stub, 'w') as f:
+			f.write(STUB)
+		os.chmod(cls.stub, 0o755)
+
+	@classmethod
+	def tearDownClass(cls):
+		shutil.rmtree(cls.d)
+
+	def start(self, msg):
+		log = os.path.join(self.d, 'argv.log')
+		with contextlib.suppress(FileNotFoundError):
+			os.remove(log)
+		env = {**os.environ, 'WEBSHOT_BROWSER': self.stub, 'STUB_LOG': log, 'STUB_MSG': msg}
+		r = subprocess.run(
+			['node', BIN, 'about:blank'], check=False, capture_output=True, text=True, timeout=60, env=env
+		)
+		with open(log) as f:
+			starts = f.read().splitlines()
+		for argv in starts:
+			profile = next(a.split('=', 1)[1] for a in argv.split() if a.startswith('--user-data-dir='))
+			self.assertFalse(os.path.exists(profile), 'every profile is removed')
+		return r, starts
+
+	def test_retries_without_sandbox_only_when_it_cannot_start(self):
+		for msg in (
+			'[1:1:FATAL:zygote_host_impl_linux.cc(130)] No usable sandbox! ... you can try using --no-sandbox.',
+			'[1:1:ERROR:zygote_host_impl_linux.cc(103)] Running as root without --no-sandbox is not supported.',
+		):
+			r, starts = self.start(msg)
+			self.assertEqual(r.returncode, 3, r.stderr)
+			self.assertEqual(len(starts), 2, starts)
+			self.assertNotIn('--no-sandbox', starts[0].split())
+			self.assertIn('--no-sandbox', starts[1].split())
+			self.assertIn("warning: Chromium's sandbox cannot start here", r.stderr)
+			self.assertIn('stub: second start', r.stderr)
+
+	def test_other_failures_are_not_retried(self):
+		r, starts = self.start('error while loading shared libraries: libnss3.so')
+		self.assertEqual(r.returncode, 3, r.stderr)
+		self.assertEqual(len(starts), 1, starts)
+		self.assertNotIn('--no-sandbox', starts[0].split())
+		self.assertNotIn('sandbox cannot start', r.stderr)
+		self.assertIn('libnss3.so', r.stderr)
 
 
 if __name__ == '__main__':

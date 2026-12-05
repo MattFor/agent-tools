@@ -109,12 +109,18 @@ def put(h, srcs, dest, timeout):
 	return r.returncode or t.returncode
 
 
+def remote_dir(s):
+	"""Quote the folder of a remote source. tar reads each -C from the one before, so a relative one is anchored."""
+	d = os.path.dirname(s.rstrip('/')) or '.'
+	return remote_path(d) if d.startswith(('/', '~')) else '"$PWD"/' + shlex.quote(d)
+
+
 def get(h, srcs, dest, timeout):
 	os.makedirs(dest, exist_ok=True)
-	parts = ' '.join(
-		f'-C {remote_path(os.path.dirname(s) or ".")} {shlex.quote(os.path.basename(s.rstrip("/")))}' for s in srcs
-	)
-	with subprocess.Popen(['tar', '-xvf', '-', '-C', dest], stdin=subprocess.PIPE) as t:
+	parts = ' '.join(f'-C {remote_dir(s)} {shlex.quote(os.path.basename(s.rstrip("/")))}' for s in srcs)
+	# Only the members asked for: the far side builds the archive and could add others.
+	names = [os.path.basename(s.rstrip('/')) for s in srcs]
+	with subprocess.Popen(['tar', '-xvf', '-', '-C', dest, '--', *names], stdin=subprocess.PIPE) as t:
 		try:
 			p = subprocess.run(argv(h, f'tar -cf - {parts}'), stdout=t.stdin, timeout=timeout, check=False)
 		except subprocess.TimeoutExpired:

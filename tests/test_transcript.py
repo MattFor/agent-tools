@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -218,6 +219,68 @@ class Transcript(unittest.TestCase):
 		full = self.run_t('tools', COPILOT_SID[:6], '--full').stdout
 		self.assertIn('--- command\nnpm test', full)
 		self.assertIn('no session', self.run_t('show', 'ffffffff').stderr)
+
+
+class ControlCharacters(unittest.TestCase):
+	"""Escape sequences stored in a transcript (OSC 52 sets the clipboard in tmux) must not reach the terminal."""
+
+	EVIL = 'x\x1b]52;c;ZWNobyBoaQ==\x07\r\u009b2Jy'
+
+	@classmethod
+	def setUpClass(cls):
+		cls.d = tempfile.mkdtemp()
+		t = '2026-11-20T10:00:00.000Z'
+		jsonl(
+			f'{cls.d}/claude/projects/-evil/{SID}.jsonl',
+			[
+				{
+					'timestamp': t,
+					'cwd': '/evil' + cls.EVIL,
+					'message': {'role': 'user', 'content': 'marker ' + cls.EVIL},
+				},
+				{
+					'timestamp': 'not a time' + cls.EVIL,
+					'message': {
+						'role': 'assistant',
+						'content': [
+							{'type': 'tool_use', 'name': 'Bash' + cls.EVIL, 'input': {'command': 'marker ' + cls.EVIL}},
+							{'type': 'tool_use', 'name': 'Other', 'input': {'query': 'marker ' + cls.EVIL}},
+						],
+					},
+				},
+				{
+					'timestamp': t,
+					'message': {'role': 'user', 'content': [{'type': 'tool_result', 'content': 'marker ' + cls.EVIL}]},
+				},
+			],
+		)
+
+	@classmethod
+	def tearDownClass(cls):
+		shutil.rmtree(cls.d)
+
+	def run_raw(self, *args):
+		env = {**os.environ, 'HOME': self.d, 'CLAUDE_CONFIG_DIR': f'{self.d}/claude', 'TZ': 'UTC'}
+		for k in ('CLAUDE_CODE_SESSION_ID', 'CODEX_HOME', 'COPILOT_HOME', 'VIBE_HOME'):
+			env.pop(k, None)
+		# bytes: text mode would turn a lone CR into a newline and hide it
+		return subprocess.run([sys.executable, BIN, *args], capture_output=True, env=env, check=False).stdout
+
+	def test_every_command_shows_controls_as_symbols(self):
+		for args in (
+			('sessions',),
+			('find', 'marker'),
+			('show', SID[:8]),
+			('tools', SID[:8]),
+			('tools', SID[:8], '--full'),
+		):
+			out = self.run_raw(*args)
+			self.assertIn(b'marker', out, args)
+			for bad in (b'\x1b', b'\x07', b'\r', '\u009b'.encode()):
+				self.assertNotIn(bad, out, (args, bad, out))
+			self.assertIn('x␛]52;c;ZWNobyBoaQ==␇␍?2Jy'.encode(), out, (args, out))
+		full = self.run_raw('tools', SID[:8], '--full').decode()
+		self.assertIn('--- command\nmarker x␛', full, 'tabs and newlines stay, so a command can still be copied')
 
 
 if __name__ == '__main__':

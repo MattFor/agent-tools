@@ -25,7 +25,8 @@ usage: webshot URL [OUT.png] [options]
 Stderr gets the final URL, HTTP status, console errors and uncaught exceptions, one per line.
 URL may also be a local file or host:port (http:// assumed).
 Browser: $WEBSHOT_BROWSER, else the newest Playwright chrome-headless-shell, else chromium,
-google-chrome or chrome-headless-shell on PATH.
+google-chrome or chrome-headless-shell on PATH. It runs in Chromium's sandbox; where that cannot start
+(no user namespaces, root in a container) webshot warns and runs it without.
 Exit: 0 loaded, 1 page failed to load (network error or HTTP >= 400), 2 usage, 3 other error.`;
 
 const report = { url: null, status: null, errors: [], saved: null };
@@ -34,7 +35,12 @@ let profile;
 let done = false;
 let step = 'starting the browser';
 
-const say = (line) => process.stderr.write(`${line}\n`);
+// Page text must not drive the terminal (OSC 52 sets the clipboard in tmux): control characters print as symbols.
+const visible = (s) =>
+    String(s).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, (c) =>
+        c < ' ' ? String.fromCharCode(0x2400 + c.charCodeAt(0)) : c === '\x7f' ? '␡' : '?'
+    );
+const say = (line) => process.stderr.write(`${visible(line)}\n`);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const where = (url, line) => (url ? ` (${url}${line === undefined ? '' : `:${line + 1}`})` : '');
 
@@ -102,7 +108,8 @@ async function finish(code, msg) {
     if (done) return;
     done = true;
     if (report.url) say(`url: ${report.url}\nstatus: ${report.status ?? '-'}`);
-    report.errors.forEach(say);
+    // One line each: a page must not forge a status: or saved: line.
+    report.errors.forEach((e) => say(e.replace(/\n/g, ' ')));
     if (report.saved) say(`saved: ${report.saved}`);
     if (msg) say(`webshot: ${msg}`);
     if (proc?.pid && proc.exitCode === null && proc.signalCode === null) {
@@ -117,35 +124,51 @@ async function finish(code, msg) {
     process.exit(code);
 }
 
-async function main() {
-    const o = parseArgs(process.argv.slice(2));
-    if (typeof WebSocket === 'undefined')
-        throw new Error(`needs Node 22+ (global WebSocket), this is ${process.version}`);
-    setTimeout(() => finish(3, `timed out after ${o.timeout}s while ${step}`), o.timeout * 1000);
-    const browser = findBrowser();
+// What Chromium prints when its sandbox cannot start: no unprivileged user namespaces, root in a container.
+const NO_SANDBOX = /No usable sandbox|without --no-sandbox|zygote_host|new namespace/i;
+
+function launch(browser, sandbox) {
     // Not under $TMPDIR: a long profile path overflows Chromium's singleton socket path and it aborts.
     profile = fs.mkdtempSync('/tmp/webshot-');
     const args = [
         '--headless',
-        // As Playwright does: distros that block unprivileged user namespaces (Ubuntu 24.04) crash the sandbox.
-        '--no-sandbox',
+        ...(sandbox ? [] : ['--no-sandbox']),
         '--remote-debugging-port=0',
         `--user-data-dir=${profile}`,
         '--hide-scrollbars',
         '--mute-audio'
     ];
     proc = spawn(browser, args, { detached: true, stdio: ['ignore', 'ignore', 'pipe'] });
-    const wsUrl = await new Promise((resolve, reject) => {
+    return new Promise((resolve, reject) => {
         let log = '';
         proc.on('error', (e) => reject(new Error(`cannot run ${browser}: ${e.message}`)));
-        proc.on('exit', () =>
-            reject(new Error(`${browser} exited before DevTools started: ${log.trim().slice(-500)}`))
+        // 'close', not 'exit': the whole log is read by then.
+        proc.on('close', () =>
+            reject(
+                Object.assign(new Error(`${browser} exited before DevTools started: ${log.trim().slice(-500)}`), {
+                    sandbox: sandbox && NO_SANDBOX.test(log)
+                })
+            )
         );
         proc.stderr.on('data', (d) => {
             log += d;
             const m = /DevTools listening on (ws:\/\/\S+)/.exec(log);
             if (m) resolve(m[1]);
         });
+    });
+}
+
+async function main() {
+    const o = parseArgs(process.argv.slice(2));
+    if (typeof WebSocket === 'undefined')
+        throw new Error(`needs Node 22+ (global WebSocket), this is ${process.version}`);
+    setTimeout(() => finish(3, `timed out after ${o.timeout}s while ${step}`), o.timeout * 1000);
+    const browser = findBrowser();
+    const wsUrl = await launch(browser, true).catch((e) => {
+        if (!e.sandbox) throw e;
+        say("webshot: warning: Chromium's sandbox cannot start here, so this page runs without it");
+        fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5 });
+        return launch(browser, false);
     });
 
     const ws = new WebSocket(wsUrl);
@@ -267,7 +290,11 @@ async function main() {
     if (o.eval !== undefined) {
         step = '--eval';
         const r = await evaluate(o.eval);
-        process.stdout.write(`${r.unserializableValue ?? JSON.stringify(r.value) ?? 'undefined'}\n`);
+        // JSON.stringify leaves DEL and C1 controls raw; as \u escapes the JSON keeps its value.
+        const json = r.unserializableValue ?? JSON.stringify(r.value) ?? 'undefined';
+        process.stdout.write(
+            `${json.replace(/[\x7f-\x9f]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`)}\n`
+        );
     }
     if (o.pos[1]) {
         step = 'taking the screenshot';

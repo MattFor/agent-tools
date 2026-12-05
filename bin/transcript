@@ -43,6 +43,7 @@ ROOTS = {
 }
 UUID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
 NOISE = ('<system-reminder>', '<local-command-', '<task-notification>')
+CONTROL = re.compile(r'[\x00-\x08\x0b-\x1f\x7f-\x9f]')
 
 
 def files(agent=None):
@@ -333,6 +334,11 @@ def body(e):
 	return f'[{e["name"]}] {tool_line(e)}' if e['role'] == 'tool' else e['text']
 
 
+def visible(s):
+	"""Control characters as symbols (ESC as ␛): stored text must not drive the terminal it is printed to."""
+	return CONTROL.sub(lambda m: chr(0x2400 + ord(m[0])) if m[0] < ' ' else '␡' if m[0] == '\x7f' else '?', s)
+
+
 def one_line(s, width):
 	s = s.replace('\n', ' ⏎ ')
 	return s if len(s) <= width else s[: width - 1] + '…'
@@ -414,8 +420,8 @@ def cmd_find(a):
 			m = pats[0].search(s)
 			lo = max(0, m.start() - a.width // 3) if m else 0
 			sub = ' sub' if '/subagents/' in path else ''
-			print(f'{local(e["t"])[:16]}  {agent:7} {sid[:8]}{sub}  {info[1]}  {e["role"]}: ', end='')
-			print(('…' if lo else '') + one_line(s[lo:], a.width))
+			print(visible(f'{local(e["t"])[:16]}  {agent:7} {sid[:8]}{sub}  {info[1]}  {e["role"]}: '), end='')
+			print(visible(('…' if lo else '') + one_line(s[lo:], a.width)))
 			shown += 1
 			if shown >= a.n:
 				return
@@ -441,7 +447,7 @@ def cmd_sessions(a):
 		if a.proj and a.proj.lower() not in cwd.lower():
 			continue
 		last = f'  last {datetime.fromtimestamp(mtime):%H:%M:%S}' if until is not None else ''
-		print(f'{local(start)[:16]}{last}  {agent:7} {sid[:8]}  {cwd}  {one_line(first, 100)}')
+		print(visible(f'{local(start)[:16]}{last}  {agent:7} {sid[:8]}  {cwd}  {one_line(first, 100)}'))
 		shown += 1
 		if shown >= a.n:
 			break
@@ -451,7 +457,7 @@ def cmd_show(a):
 	rx = re.compile(a.grep, re.IGNORECASE) if a.grep else None
 	for agent, _sid, path in resolve(a.id):
 		if '/subagents/' in path:
-			print(f'--- subagent {os.path.basename(path)}')
+			print(visible(f'--- subagent {os.path.basename(path)}'))
 		prev = None
 		for e in events(agent, path):
 			if e['role'] == 'cwd' or (a.role and e['role'] != a.role):
@@ -461,7 +467,7 @@ def cmd_show(a):
 			if (rx and not rx.search(s)) or (e['role'], s) == prev:
 				continue
 			prev = (e['role'], s)
-			print(f'{local(e["t"])[11:19]} {e["role"]:9} {one_line(s, a.width)}')
+			print(visible(f'{local(e["t"])[11:19]} {e["role"]:9} {one_line(s, a.width)}'))
 
 
 def cmd_tools(a):
@@ -474,16 +480,16 @@ def cmd_tools(a):
 			if rx and not rx.search(s):
 				continue
 			if a.full:
-				print(f'=== {local(e["t"])} {e["name"]}')
+				print(visible(f'=== {local(e["t"])} {e["name"]}'))
 				inp = e['input'] if isinstance(e['input'], dict) else {}
-				# Commands and file contents print raw so they can be copied as they were.
+				# Commands and file contents print as they were, tabs and newlines kept, so they can be copied.
 				for k in ('command', 'cmd', 'content', 'old_string', 'new_string'):
 					if isinstance(inp.get(k), str):
-						print(f'--- {k}\n{inp[k]}')
+						print(visible(f'--- {k}\n{inp[k]}'))
 				if not any(isinstance(inp.get(k), str) for k in ('command', 'cmd', 'content')):
-					print(s)
+					print(visible(s))
 			else:
-				print(f'{local(e["t"])[11:19]} {e["name"]:12} {one_line(s, 300)}')
+				print(visible(f'{local(e["t"])[11:19]} {e["name"]:12} {one_line(s, 300)}'))
 
 
 def main():
