@@ -1,0 +1,414 @@
+#!/usr/bin/env python3
+"""postmortem: how an earlier boot ended (a freeze, a crash, a hard power-off), from what this machine kept.
+
+	postmortem [-b N] [--end TIME] [--window MIN] [--scan DIR]...
+
+-b N picks the boot: 1 (default) is the one before this one, 2 the one before that. Sections:
+  boot      clean shutdown or not, and the logins (terminals, tmux panes) still open at the end
+  writes    the last files written on each disk; a disk that stops minutes before the others dropped out,
+            all disks stopping together is a system-wide stall or a power loss
+  lost      files written just before the end whose data never reached the disk (zero bytes)
+  logs      the last line of each service log, syslog/socklog/journal lines just before the end (repeats
+            collapsed), the desktop session and X logs, kernel crash records (pstore)
+  disks     filesystem error counters, NVMe model, power-state setting and health
+  sessions  agent sessions (Claude Code, Codex, ...) written in the 90 minutes before the end (`transcript`)
+Root-only parts (socklog, the journal, dmesg, nvme smart-log) are read when allowed, else the sudo command that
+reads them is printed. TIME is 'YYYY-MM-DD HH:MM[:SS]' local. Read-only: it never changes anything. Run it soon
+after the reboot: programs that start again rewrite their files, and their old times are gone.
+"""
+
+import argparse
+import concurrent.futures
+import contextlib
+import glob
+import os
+import platform
+import pwd
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import time
+from datetime import datetime
+
+WTMP = '/var/log/wtmp'
+DISK_FS = {'ext2', 'ext3', 'ext4', 'xfs', 'btrfs', 'f2fs', 'vfat', 'exfat', 'ntfs', 'ntfs3', 'fuseblk', 'bcachefs'}
+# utmp records: 384 bytes where ut_tv is 32-bit (x86, 32-bit ARM), 400 on other 64-bit glibc (aarch64).
+UTMP = {384: '<h2xi32s4s32s256shhiii4i20x', 400: '<h2xi32s4s32s256shhqqq4i20x4x'}
+ISO_UTC = re.compile(r'^(\d{4}-\d\d-\d\d)[_T](\d\d:\d\d:\d\d(?:\.\d+)?)\s')  # svlogd -tt, socklog
+ISO_TZ = re.compile(r'^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:[+-]\d\d:\d\d|Z))\s')  # rsyslog
+BSD = re.compile(r'^([A-Z][a-z]{2}) +(\d+) (\d\d:\d\d:\d\d)\s')  # classic syslog, local time
+TAI = re.compile(r'^@([0-9a-f]{24})\s')
+DISK_MSG = re.compile(
+	r'nvme|ext4|btrfs|xfs|i/o error|blk_update|mce|hardware error|aer|recover|orphan|reset', re.IGNORECASE
+)
+SMART_KEYS = ('critical_warning', 'temperature', 'percentage_used', 'media_errors', 'num_err_log_entries',
+	'unsafe_shutdowns', 'power_cycles')  # fmt: skip
+
+
+def hms(t, ref=None):
+	"""Local time; the date too when it differs from ref's."""
+	lt = time.localtime(t)
+	day = ref is not None and time.strftime('%F', lt) != time.strftime('%F', time.localtime(ref))
+	return time.strftime('%F %H:%M:%S' if day or ref is None else '%H:%M:%S', lt)
+
+
+def gap(s):
+	s = int(s)
+	return f'{s // 60}m{s % 60:02d}s' if s >= 60 else f'{s}s'
+
+
+def boots(path):
+	"""Boots from wtmp in file order (record times can be wrong, the order is not): start, end, down, open logins."""
+	size = UTMP[384] if platform.machine() in ('x86_64', 'i386', 'i686') or struct.calcsize('P') == 4 else UTMP[400]
+	n = struct.calcsize(size)
+	try:
+		with open(path, 'rb') as f:
+			data = f.read()
+	except OSError:
+		return []
+	if len(data) % n:
+		print(f'postmortem: {path} is not in the {n}-byte record format, boot list skipped', file=sys.stderr)
+		return []
+	out, cur, logins, now = [], None, {}, time.time()
+	for r in struct.iter_unpack(size, data):
+		typ, line, user, host, t = r[0], r[2], r[4], r[5], r[9]
+		line, user, host = (b.split(b'\0', 1)[0].decode(errors='replace') for b in (line, user, host))
+		if typ == 2 and not (cur['start'] if cur else 0) < t <= now:
+			continue  # a stray boot record with a time out of order (seen with years like 2083)
+		if typ == 2:  # BOOT_TIME
+			if cur:
+				cur['end'], cur['open'] = t, list(logins.values())
+			cur, logins = {'start': t, 'end': None, 'down': None, 'open': []}, {}
+			out.append(cur)
+		elif cur is None:
+			continue
+		elif typ == 1 and user == 'shutdown':
+			cur['down'] = t
+		elif typ == 7:  # USER_PROCESS
+			logins[line] = (user, line, host, t)
+		elif typ == 8:  # DEAD_PROCESS
+			logins.pop(line, None)
+	if cur:
+		cur['open'] = list(logins.values())
+	return out
+
+
+def btime():
+	with open('/proc/stat') as f:
+		return next(int(x.split()[1]) for x in f if x.startswith('btime'))
+
+
+def section(name):
+	print(f'\n== {name}')
+
+
+def show_boot(b, n, end, start):
+	section(f'boot -{n}')
+	if b is None:
+		print(f'no wtmp record; window {hms(start)} to {hms(end)}')
+		return
+	how = f'clean shutdown at {hms(b["down"], end)}' if b['down'] else 'no shutdown record: crash, reset or power-off'
+	print(f'started {hms(b["start"])}, next boot {hms(end)}: {how}')
+	if b['down']:
+		return
+	for user, line, host, t in b['open']:
+		print(f'open at the end: {user} {line} {host or "-"} since {hms(t, end)}')
+
+
+def scan_targets(home, scan):
+	"""Folders to scan grouped by device: home and /var/log on the root disk, every other disk whole."""
+	if scan:
+		return [(d, [d]) for d in scan]
+	groups, seen = [], set()
+	with open('/proc/self/mounts') as f:
+		mounts = [(s, m.replace('\\040', ' '), fs) for s, m, fs, *_ in (x.split() for x in f)]
+	for src, mnt, fs in mounts:
+		if not src.startswith('/dev/') or fs not in DISK_FS or src in seen:
+			continue
+		seen.add(src)
+		dirs = [mnt]
+		if mnt == '/':  # the whole system disk is too big to walk: where programs write
+			dev = os.stat(mnt).st_dev
+			dirs = [d for d in (home, '/var/log') if os.path.isdir(d) and os.stat(d).st_dev == dev]
+		if dirs:
+			groups.append((f'{mnt} ({src})', dirs))
+	return groups
+
+
+def newest(dirs, start, end, limit):
+	"""(mtime, path) of files changed in [start, end], newest first, through find (fast, stays on one disk)."""
+	cmd = [
+		'find',
+		*dirs,
+		'-xdev',
+		'-type',
+		'f',
+		'-newermt',
+		f'@{start}',
+		'!',
+		'-newermt',
+		f'@{end}',
+		'-printf',
+		'%T@ %p\n',
+	]
+	try:
+		r = subprocess.run(cmd, capture_output=True, text=True, timeout=limit, check=False, errors='replace')
+		out, cut = r.stdout, False
+	except subprocess.TimeoutExpired as e:
+		out, cut = (e.stdout or b'').decode(errors='replace'), True
+	rows = []
+	for x in out.splitlines():
+		t, _, p = x.partition(' ')
+		with contextlib.suppress(ValueError):
+			rows.append((float(t), p))
+	return sorted(rows, reverse=True), cut
+
+
+def zeros(path):
+	"""Why a file looks unwritten: all zero bytes, or text that ends in zero bytes. None when it looks fine."""
+	try:
+		size = os.path.getsize(path)
+		with open(path, 'rb') as f:
+			head = f.read(4096)
+			f.seek(max(size - 4096, 0))
+			tail = f.read()
+	except OSError:
+		return None
+	if size < 64:
+		return None
+	if not head.strip(b'\0') and not tail.strip(b'\0'):
+		return f'all zero bytes ({size} B)' if size <= 4096 else f'zero bytes at start and end ({size} B)'
+	n = len(tail) - len(tail.rstrip(b'\0'))
+	if n >= 8 and b'\0' not in head[: min(len(head), size - n)]:
+		return f'text ending in {n} zero bytes'
+	return None
+
+
+def show_writes(groups, start, end, limit):
+	section('writes')
+	lasts = []
+	with concurrent.futures.ThreadPoolExecutor(max(len(groups), 1)) as pool:
+		found = list(pool.map(lambda g: newest(g[1], start, end, limit), groups))
+	for (name, _dirs), (rows, cut) in zip(groups, found, strict=True):
+		note = f' (scan stopped after {limit} s)' if cut else ''
+		if not rows:
+			print(f'{name}: nothing written in the window{note}')
+			continue
+		lasts.append((rows[0][0], name, rows))
+		print(f'{name}: last write {hms(rows[0][0], end)}{note}')
+		for t, p in rows[:5]:
+			print(f'  {hms(t, end)}  {p}')
+	if len(lasts) > 1:
+		top = max(lasts)[0]
+		for t, name, _ in sorted(lasts):
+			if top - t >= 60:
+				print(f'{name} stopped {gap(top - t)} before the last write elsewhere')
+	return lasts
+
+
+def show_lost(lasts, end):
+	section('lost')
+	found = 0
+	for last, _name, rows in lasts:
+		for t, p in rows:
+			if last - t > 120 or found >= 15:
+				break
+			why = zeros(p)
+			if why:
+				found += 1
+				print(f'{hms(t, end)}  {p}: {why}')
+	if not found:
+		print('no zero-filled files among the last writes')
+	else:
+		print('zero bytes where data was written: the disk stopped taking writes, or power went, before the flush')
+
+
+def stamp(line, year):
+	m = ISO_UTC.match(line)
+	if m:
+		return datetime.fromisoformat(f'{m[1]}T{m[2]}+00:00').timestamp()
+	m = ISO_TZ.match(line)
+	if m:
+		return datetime.fromisoformat(m[1]).timestamp()
+	m = TAI.match(line)
+	if m:
+		return int(m[1][:16], 16) - 2**62 - 10
+	m = BSD.match(line)
+	if m:
+		with contextlib.suppress(ValueError):
+			return datetime.strptime(f'{year} {m[1]} {m[2]} {m[3]}', '%Y %b %d %H:%M:%S').timestamp()
+	return None
+
+
+def log_lines(files, start, end):
+	"""(time, line) from log files in [start, end], oldest first, duplicates dropped."""
+	year = time.localtime(end).tm_year
+	out = set()
+	for p in files:
+		try:
+			if os.path.getmtime(p) < start:
+				continue
+			with open(p, errors='replace') as f:
+				for line in f:
+					t = stamp(line, year)
+					if t is not None and start <= t < end:
+						out.add((t, line.rstrip('\n')))
+		except OSError:
+			continue
+	return sorted(out)
+
+
+def body(line):
+	"""A log line without its time stamps, for grouping repeats."""
+	line = re.sub(r'^\S+\s+', '', line, count=1) if line[:1] in '@0123456789' else line
+	return re.sub(r'\b[A-Z][a-z]{2} +\d+ \d\d:\d\d:\d\d ', '', line, count=1)
+
+
+def collapsed(rows, end, keep=40):
+	"""Print the last `keep` distinct messages; a message repeated (numbers aside) shows once with a count."""
+	groups = {}
+	for t, line in rows:
+		msg = body(line)
+		k = re.sub(r'\d+', '#', msg)
+		g = groups.setdefault(k, [t, t, 0, msg])
+		g[1], g[2], g[3] = t, g[2] + 1, msg
+	for first, last, n, msg in sorted(groups.values(), key=lambda g: g[1])[-keep:]:
+		span = f' x{n} from {hms(first, end)}' if n > 1 else ''
+		print(f'  {hms(last, end)}{span}  {msg[:220]}')
+
+
+def show_logs(b, n, start, end, home, log):
+	section('logs')
+	shut = 0
+	services = []
+	for d in sorted(glob.glob(f'{log}/*/')):
+		if d.rstrip('/').endswith('socklog'):
+			continue
+		if not os.access(d, os.R_OK | os.X_OK):
+			shut += 1
+			continue
+		files = glob.glob(f'{d}current') + glob.glob(f'{d}@*')
+		if files:
+			rows = log_lines(files, start, end)
+			if rows:
+				services.append((rows[-1][0], os.path.basename(d.rstrip('/')), body(rows[-1][1])))
+	for t, name, msg in sorted(services):
+		print(f'service {name}: last line {hms(t, end)}  {msg[:160]}')
+	syslog = [p for p in glob.glob(f'{log}/socklog/*/*') if os.path.basename(p) == 'current' or '/@' in p]
+	syslog += [p for x in ('syslog', 'messages', 'kern.log') for p in glob.glob(f'{log}/{x}*') if p[-3:] != '.gz']
+	if os.path.isdir(f'{log}/socklog') and not os.access(f'{log}/socklog', os.R_OK | os.X_OK):
+		shut += 1
+		print('socklog: needs root or the socklog group')
+	rows = log_lines([p for p in syslog if os.access(p, os.R_OK)], end - 900, end)
+	if rows:
+		print(f'syslog, the 15 minutes before the end ({len(rows)} lines, repeats collapsed):')
+		collapsed(rows, end)
+	if shutil.which('journalctl'):
+		r = subprocess.run(['journalctl', f'-b-{n}', '-n', '60', '--no-pager', '-o', 'short-iso'],
+			capture_output=True, text=True, check=False)  # fmt: skip
+		print('journal, last 60 lines of that boot:')
+		print('\n'.join('  ' + x for x in (r.stdout or r.stderr).splitlines()[-60:]))
+	for p in (f'{home}/.xsession-errors', f'{home}/.xsession-errors.old'):
+		if os.path.isfile(p) and b and b['start'] <= os.path.getmtime(p) <= end:
+			with open(p, errors='replace') as f:
+				tail = [x.rstrip('\n') for x in f.readlines()[-200:] if x.strip()]
+			why = zeros(p)
+			print(f'{p}: last written {hms(os.path.getmtime(p), end)}{"; " + why if why else ""}')
+			prev, count = None, 0
+			for x in [*tail[-15:], None]:
+				if x == prev:
+					count += 1
+					continue
+				if prev is not None:
+					print(f'  {prev.replace(chr(0), "")[:200]}' + (f'  (x{count})' if count > 1 else ''))
+				prev, count = x, 1
+	for p in (f'{log}/Xorg.0.log', f'{log}/Xorg.0.log.old', f'{home}/.local/share/xorg/Xorg.0.log.old'):
+		if os.path.isfile(p) and b and b['start'] <= os.path.getmtime(p) <= end:
+			with open(p, errors='replace') as f:
+				bad = [x.rstrip() for x in f.readlines()[-300:] if re.search(r'\(EE\)|Fatal|Backtrace|segfault', x)]
+			print(f'{p}: last written {hms(os.path.getmtime(p), end)}, {len(bad)} error lines in its tail')
+			for x in bad[-8:]:
+				print(f'  {x[:200]}')
+	store = sorted(glob.glob('/sys/fs/pstore/*'))
+	print(f'pstore: {", ".join(map(os.path.basename, store))}' if store else 'pstore: empty, no kernel crash record')
+	return shut
+
+
+def show_disks(root):
+	section('disks')
+	for d in sorted(glob.glob('/sys/fs/ext4/*/errors_count')):
+		dev = d.split('/')[4]
+		vals = {}
+		for k in ('errors_count', 'first_error_time', 'last_error_time'):
+			with contextlib.suppress(OSError), open(f'/sys/fs/ext4/{dev}/{k}') as f:
+				vals[k] = int(f.read().strip() or 0)
+		last = vals.get('last_error_time', 0)
+		print(f'ext4 {dev}: {vals.get("errors_count", 0)} errors' + (f', last at {hms(last)}' if last else ''))
+	for c in sorted(glob.glob('/sys/class/nvme/nvme*')):
+		info = []
+		for k in ('model', 'firmware_rev'):
+			with contextlib.suppress(OSError), open(f'{c}/{k}') as f:
+				info.append(f.read().strip())
+		print(f'{os.path.basename(c)}: {" ".join(info)}')
+		if root and shutil.which('nvme'):
+			r = subprocess.run(['nvme', 'smart-log', f'/dev/{os.path.basename(c)}'], capture_output=True, text=True,
+				check=False)  # fmt: skip
+			for x in r.stdout.splitlines():
+				if x.split(':')[0].strip().lower() in SMART_KEYS:
+					print('  ' + re.sub(r'\s+', ' ', x.strip()))
+	with contextlib.suppress(OSError), open('/sys/module/nvme_core/parameters/default_ps_max_latency_us') as f:
+		v = f.read().strip()
+		print(f'NVMe power-state switching (APST): {"off" if v == "0" else f"on, max latency {v} us"}')
+	r = subprocess.run(['dmesg'], capture_output=True, text=True, check=False)
+	hits = [x for x in r.stdout.splitlines() if DISK_MSG.search(x)]
+	if r.returncode == 0:
+		print('this boot\'s kernel messages about disks and hardware (recovery here means an unclean end):')
+		print('\n'.join('  ' + x[:200] for x in hits[-25:]) or '  none')
+
+
+def main():
+	p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+	p.add_argument('-b', '--boot', type=int, default=1, metavar='N', help='boots back (1 = the one before this)')
+	p.add_argument('--end', metavar='TIME', help='end of the window instead of the next boot')
+	p.add_argument('--window', type=int, default=60, metavar='MIN', help='how far back to look for writes')
+	p.add_argument('--scan', action='append', metavar='DIR', help='scan only these folders')
+	p.add_argument('--wtmp', default=WTMP, help=argparse.SUPPRESS)
+	p.add_argument('--logdir', default='/var/log', help=argparse.SUPPRESS)
+	p.add_argument('--limit', type=int, default=120, metavar='S', help='seconds per disk scan')
+	a = p.parse_args()
+	root = os.geteuid() == 0
+	user = os.environ.get('SUDO_USER') if root else None
+	home = pwd.getpwnam(user).pw_dir if user else os.path.expanduser('~')
+	bs = boots(a.wtmp)
+	b = bs[-1 - a.boot] if len(bs) > a.boot else None
+	if a.end:
+		end = datetime.fromisoformat(a.end).timestamp()
+	elif b and b['end']:
+		end = min(b['end'], btime()) if a.boot == 1 else b['end']
+	elif a.boot == 1:
+		end = btime()
+	else:
+		sys.exit(f'postmortem: wtmp holds {len(bs)} boots, no boot -{a.boot}')
+	start = end - a.window * 60
+	show_boot(b, a.boot, end, b['start'] if b else start)
+	lasts = show_writes(scan_targets(home, a.scan), max(start, b['start'] if b else start), end, a.limit)
+	show_lost(lasts, end)
+	shut = show_logs(b, a.boot, b['start'] if b else start, end, home, a.logdir)
+	show_disks(root)
+	tr = shutil.which('transcript')
+	if tr:
+		section('sessions')
+		at = datetime.fromtimestamp(end).strftime('%Y-%m-%d %H:%M:%S')
+		env = {**os.environ, 'HOME': home}
+		r = subprocess.run([tr, 'sessions', '--at', at, '--within', '90', '-n', '40'], env=env, capture_output=True,
+			text=True, check=False)  # fmt: skip
+		print(r.stdout.rstrip() or 'no agent session written in the 90 minutes before the end')
+	if not root and (shut or shutil.which('nvme')):
+		me = os.path.realpath(sys.argv[0])
+		print(f'\nroot-only logs (socklog, journal, dmesg, nvme smart-log): sudo {me} -b {a.boot}')
+
+
+if __name__ == '__main__':
+	main()

@@ -9,7 +9,8 @@ Use these instead of writing the same heredoc, loop or ssh line again. Each has 
   without retyping it. One failing block writes nothing; `-n` shows the diff. Not a Python replace or slice
   heredoc, nor a long `sed -i`.
 - **Past sessions** (Claude Code, Codex, Copilot, Antigravity, Cursor, Vibe): `transcript find TERM… [--role user|assistant|tool|result] [-a codex] [-p FOLDER] [--since DATE]`,
-  `transcript sessions`, `transcript show ID`, `transcript tools ID --grep RE --full` (recover a command as it was run).
+  `transcript sessions [--at TIME]` (`--at`: those written in the hour before TIME), `transcript show ID`,
+  `transcript tools ID --grep RE --full` (recover a command as it was run). Times are local.
 - **Other machines**: `on HOST [-t SECS] 'cmd'` (stdin and exit code pass through), `on HOST put SRC… DIR` /
   `get` (prints sha256 vs local), `on all 'cmd'`, `-d` for the desktop's DISPLAY/DBUS, `on -l` lists hosts.
 - **Waiting**: `waitfor [-t SECS] http URL | port N | proc PAT | gone PID|PAT | log FILE RE | file PATH | ci | -- CMD`
@@ -28,6 +29,10 @@ Use these instead of writing the same heredoc, loop or ssh line again. Each has 
   tails shown. Not a hand-chained `fmt && clippy && test | tail`.
 - **Disk space**: `reclaim [PATH]` ranks regenerable space (build dirs, venvs, caches, trash, old downloads)
   with the command that frees each; it never deletes.
+- **After a freeze, crash or hard power-off**: `postmortem [-b N]` (N boots back, default the last one) shows
+  how that boot ended, open logins, the last write per disk (a disk that stops early dropped out), zero-filled
+  files, logs before the end, disk health and agent sessions. Run it soon after the reboot, before programs
+  rewrite their files; `sudo "$(command -v postmortem)"` adds the root-only logs.
 - **Bot pull requests**: `gh-dependabot [--owner OWNER | REPO…] [--merge]` lists Dependabot/Renovate PRs with
   check state; `--merge` merges only the green, mergeable ones (only when the user asked for merging).
 - **GitHub vs Codeberg mirrors**: `forge-diff [--owner OWNER | REPO…] --tea-login NAME` reports missing repos,

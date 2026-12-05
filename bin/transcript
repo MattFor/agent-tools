@@ -2,12 +2,14 @@
 """transcript: search and read past Claude Code, Codex, Copilot, Antigravity, Cursor and Vibe CLI sessions.
 
 	transcript sessions [-a AGENT] [-p PROJ] [-n 20]          newest first: date, agent, id, folder, first prompt
+	transcript sessions --at TIME [--within 60]               sessions last written in the minutes before TIME
 	transcript find TERM... [-r] [--role R] [--since DATE] [-a AGENT] [-p PROJ] [-n 30]
 	                                                           messages containing every TERM (-r: TERMs are regexes)
 	transcript show ID [--role R] [--grep RE] [-w 400]         one session as a readable log
 	transcript tools ID [--name NAME] [--grep RE] [--full]     its tool calls with their inputs
 
-ID is a session id or a unique prefix of one. Roles: user, assistant, tool (a call), result (its output).
+ID is a session id or a unique prefix of one. Roles: user, assistant, tool (a call), result (its output). Times are
+local; TIME is 'YYYY-MM-DD HH:MM[:SS]'.
 AGENT: claude, codex, copilot, antigravity, cursor, vibe. PROJ matches the session's folder (substring). The calling
 Claude Code session is left out of find (--self keeps it). Locations follow CLAUDE_CONFIG_DIR, CODEX_HOME, COPILOT_HOME
 and VIBE_HOME.
@@ -69,6 +71,15 @@ def files(agent=None):
 	out.sort(key=lambda x: os.path.getmtime(x[2]), reverse=True)
 	# A cursor session can sit in both roots after the move to ~/.grok: cmd_sessions and resolve() dedupe by id.
 	return out
+
+
+def local(t):
+	"""An event time (ISO, mostly UTC) as local 'YYYY-MM-DD HH:MM:SS'; unparsable text passes through."""
+	try:
+		d = datetime.fromisoformat(t)
+	except ValueError:
+		return t.replace('T', ' ')
+	return (d.astimezone() if d.tzinfo else d).strftime('%Y-%m-%d %H:%M:%S')
 
 
 def text_of(c):
@@ -396,7 +407,7 @@ def cmd_find(a):
 			m = pats[0].search(s)
 			lo = max(0, m.start() - a.width // 3) if m else 0
 			sub = ' sub' if '/subagents/' in path else ''
-			print(f'{e["t"][:16].replace("T", " ")}  {agent:7} {sid[:8]}{sub}  {info[1]}  {e["role"]}: ', end='')
+			print(f'{local(e["t"])[:16]}  {agent:7} {sid[:8]}{sub}  {info[1]}  {e["role"]}: ', end='')
 			print(('…' if lo else '') + one_line(s[lo:], a.width))
 			shown += 1
 			if shown >= a.n:
@@ -408,14 +419,19 @@ def cmd_find(a):
 
 def cmd_sessions(a):
 	seen, shown = set(), 0
+	until = datetime.fromisoformat(a.at).timestamp() if a.at else None
 	for agent, sid, path in files(a.agent):
 		if sid in seen or '/subagents/' in path:
 			continue
 		seen.add(sid)
+		mtime = os.path.getmtime(path)
+		if until is not None and not until - a.within * 60 <= mtime <= until:
+			continue
 		start, cwd, first = session_info(agent, path)
 		if a.proj and a.proj.lower() not in cwd.lower():
 			continue
-		print(f'{start[:16].replace("T", " ")}  {agent:7} {sid[:8]}  {cwd}  {one_line(first, 100)}')
+		last = f'  last {datetime.fromtimestamp(mtime):%H:%M:%S}' if until is not None else ''
+		print(f'{local(start)[:16]}{last}  {agent:7} {sid[:8]}  {cwd}  {one_line(first, 100)}')
 		shown += 1
 		if shown >= a.n:
 			break
@@ -435,7 +451,7 @@ def cmd_show(a):
 			if (rx and not rx.search(s)) or (e['role'], s) == prev:
 				continue
 			prev = (e['role'], s)
-			print(f'{e["t"][11:19]} {e["role"]:9} {one_line(s, a.width)}')
+			print(f'{local(e["t"])[11:19]} {e["role"]:9} {one_line(s, a.width)}')
 
 
 def cmd_tools(a):
@@ -448,7 +464,7 @@ def cmd_tools(a):
 			if rx and not rx.search(s):
 				continue
 			if a.full:
-				print(f'=== {e["t"][:19]} {e["name"]}')
+				print(f'=== {local(e["t"])} {e["name"]}')
 				inp = e['input'] if isinstance(e['input'], dict) else {}
 				# Commands and file contents print raw so they can be copied as they were.
 				for k in ('command', 'cmd', 'content', 'old_string', 'new_string'):
@@ -457,7 +473,7 @@ def cmd_tools(a):
 				if not any(isinstance(inp.get(k), str) for k in ('command', 'cmd', 'content')):
 					print(s)
 			else:
-				print(f'{e["t"][11:19]} {e["name"]:12} {one_line(s, 300)}')
+				print(f'{local(e["t"])[11:19]} {e["name"]:12} {one_line(s, 300)}')
 
 
 def main():
@@ -471,6 +487,8 @@ def main():
 	p.add_argument('-a', '--agent', choices=agents)
 	p.add_argument('-p', '--proj')
 	p.add_argument('-n', type=int, default=20)
+	p.add_argument('--at', help="'YYYY-MM-DD HH:MM[:SS]': only sessions last written in the --within minutes before it")
+	p.add_argument('--within', type=int, default=60, metavar='MIN')
 	p = sp.add_parser('find')
 	p.add_argument('terms', nargs='+')
 	p.add_argument('-r', '--regex', action='store_true')

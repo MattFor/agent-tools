@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 BIN = os.path.join(os.path.dirname(__file__), '..', 'bin', 'transcript')
@@ -171,6 +172,7 @@ class Transcript(unittest.TestCase):
 			'CODEX_HOME': f'{self.d}/codex',
 			'COPILOT_HOME': f'{self.d}/copilot',
 			'VIBE_HOME': f'{self.d}/vibe',
+			'TZ': 'UTC',  # times print in local time
 		}
 		env.pop('CLAUDE_CODE_SESSION_ID', None)
 		return subprocess.run([sys.executable, BIN, *args], capture_output=True, text=True, env=env, check=False)
@@ -179,6 +181,13 @@ class Transcript(unittest.TestCase):
 		out = self.run_t('sessions').stdout
 		for want in ('claude', 'codex', 'copilot', 'deploy the site', 'review the parser', 'fix the navbar', '/repo'):
 			self.assertIn(want, out)
+
+	def test_sessions_active_at(self):
+		now = time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime(time.time() + 60))
+		out = self.run_t('sessions', '--at', now, '--within', '10').stdout
+		self.assertIn('deploy the site', out)
+		self.assertIn('  last ', out)
+		self.assertEqual(self.run_t('sessions', '--at', '2020-01-01 00:00').stdout, '')
 
 	def test_find_skips_injected_context(self):
 		out = self.run_t('find', 'deploy', '--role', 'user').stdout
