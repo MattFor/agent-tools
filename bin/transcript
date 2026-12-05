@@ -29,13 +29,14 @@ CODEX = os.environ.get('CODEX_HOME') or f'{HOME}/.codex'
 COPILOT = os.environ.get('COPILOT_HOME') or f'{HOME}/.copilot'
 ANTIGRAVITY = f'{HOME}/.gemini/antigravity-cli/brain'
 CURSOR = f'{HOME}/.cursor/projects'
+GROK = f'{HOME}/.grok/agent-host/projects'  # the unified CLI (agent-host) writes here since 2026-12-01
 VIBE = os.environ.get('VIBE_HOME') or f'{HOME}/.vibe'
 ROOTS = {
 	'claude': f'{CLAUDE}/projects',
 	'codex': f'{CODEX}/sessions',
 	'copilot': f'{COPILOT}/session-state',
 	'antigravity': ANTIGRAVITY,
-	'cursor': CURSOR,
+	'cursor': [CURSOR, GROK],
 	'vibe': f'{VIBE}/logs/session/unified',
 }
 UUID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
@@ -54,17 +55,19 @@ def files(agent=None):
 		# A Vibe session is a folder; CURRENT names its newest snapshot.
 		'vibe': '*/CURRENT',
 	}
-	for a, root in ROOTS.items():
+	for a, roots in ROOTS.items():
 		if agent and a != agent:
 			continue
-		for p in glob.glob(f'{root}/{pats[a]}', recursive=True):
-			# Claude subagents live in <session>/subagents/; they count as part of that session.
-			ids = UUID.findall(p)
-			if a == 'claude' and ids and '/memory/' not in p:
-				out.append((a, ids[0], p))
-			elif a != 'claude' and ids:
-				out.append((a, ids[-1] if a in ('codex', 'cursor') else ids[0], p))
+		for root in [roots] if isinstance(roots, str) else roots:
+			for p in glob.glob(f'{root}/{pats[a]}', recursive=True):
+				# Claude subagents live in <session>/subagents/; they count as part of that session.
+				ids = UUID.findall(p)
+				if a == 'claude' and ids and '/memory/' not in p:
+					out.append((a, ids[0], p))
+				elif a != 'claude' and ids:
+					out.append((a, ids[-1] if a in ('codex', 'cursor') else ids[0], p))
 	out.sort(key=lambda x: os.path.getmtime(x[2]), reverse=True)
+	# A cursor session can sit in both roots after the move to ~/.grok: cmd_sessions and resolve() dedupe by id.
 	return out
 
 
@@ -92,7 +95,7 @@ def events(agent, path):
 		return
 	parse, last = parsers[agent], ''
 	if agent == 'cursor':
-		m = re.search(r'/\.cursor/projects/([^/]+)/', path)
+		m = re.search(r'/(?:\.cursor|\.grok/agent-host)/projects/([^/]+)/', path)
 		if m:
 			slug = '/' + m.group(1).replace('-', '/')
 			yield {'t': '', 'role': 'cwd', 'text': slug}
@@ -212,13 +215,50 @@ def cursor_ev(d):
 				yield {'t': '', 'role': 'tool', 'name': c.get('name'), 'input': c.get('input') or {}}
 
 
+def vibe_entries(d, chunks, snapshot):
+	"""History entries of a Vibe session: the snapshot's chunks, then what the journal recorded after it."""
+	seen = set()
+	for h in chunks:
+		try:
+			with open(f'{d}/chunks/{h}.json') as f:
+				entries = json.load(f)
+		except (OSError, ValueError):
+			continue
+		for e in entries if isinstance(entries, list) else []:
+			if isinstance(e, dict):
+				seen.add(e.get('id'))
+				yield e
+	# A running turn lives only in the recovery journal until Vibe snapshots it at the turn's end.
+	later = {}
+	for jf in sorted(glob.glob(f'{d}/journal/*.jsonl')):
+		try:
+			with open(jf) as f:
+				for line in f:
+					if '"projection_delta"' not in line:
+						continue
+					try:
+						r = json.loads(line)
+					except ValueError:
+						continue
+					if not isinstance(r, dict) or (r.get('sequence') or 0) <= snapshot:
+						continue
+					for delta in (r.get('payload') or {}).get('delta') or ():
+						e = delta.get('entry') if isinstance(delta, dict) else None
+						if isinstance(e, dict) and e.get('id') not in seen:
+							# replace_entry updates an effect in place: it keeps its first position
+							later[e.get('id') or len(later)] = e
+		except OSError:
+			continue
+	yield from later.values()
+
+
 def vibe_ev(path):
 	"""Vibe stores a session as content-addressed chunks, listed in order by the current generation's manifest."""
-	# ponytail: reads the last snapshot only; a turn still running (recovery journal) shows once Vibe settles.
 	d = os.path.dirname(path)
 	try:
 		with open(path) as f:
-			gen = json.load(f)['generation']
+			cur = json.load(f)
+		gen = cur['generation']
 		with open(f'{d}/generations/{gen}/manifest.json') as f:
 			chunks = json.load(f)['projection_state']['chunks']
 	except (OSError, ValueError, KeyError, TypeError):
@@ -232,36 +272,28 @@ def vibe_ev(path):
 	if cwd:
 		# Its start time dates a session whose first turn has not been snapshotted yet.
 		yield {'t': last, 'role': 'cwd', 'text': cwd}
-	for h in chunks:
-		try:
-			with open(f'{d}/chunks/{h}.json') as f:
-				entries = json.load(f)
-		except (OSError, ValueError):
-			continue
-		for e in entries if isinstance(entries, list) else []:
-			if not isinstance(e, dict):
-				continue
-			ms = e.get('createdAt')
-			t = last = (
-				datetime.fromtimestamp(ms / 1000, UTC).strftime('%Y-%m-%dT%H:%M:%S.%f')[:-3] + 'Z'
-				if isinstance(ms, (int, float))
-				else last
-			)
-			if e.get('type') == 'message' and e.get('role') in ('user', 'assistant'):
-				txt = text_of(e.get('content'))
-				if txt:
-					yield {'t': t, 'role': e['role'], 'text': txt}
-			elif e.get('type') == 'effect':
-				det = e.get('detail') or {}
-				yield {
-					't': t,
-					'role': 'tool',
-					'name': det.get('toolName') or e.get('title'),
-					'input': det.get('input') or {},
-				}
-				out = (e.get('state') or {}).get('outputText')
-				if out:
-					yield {'t': t, 'role': 'result', 'text': str(out)}
+	for e in vibe_entries(d, chunks, cur.get('snapshot_sequence') or 0):
+		ms = e.get('createdAt')
+		t = last = (
+			datetime.fromtimestamp(ms / 1000, UTC).strftime('%Y-%m-%dT%H:%M:%S.%f')[:-3] + 'Z'
+			if isinstance(ms, (int, float))
+			else last
+		)
+		if e.get('type') == 'message' and e.get('role') in ('user', 'assistant'):
+			txt = text_of(e.get('content'))
+			if txt:
+				yield {'t': t, 'role': e['role'], 'text': txt}
+		elif e.get('type') == 'effect':
+			det = e.get('detail') or {}
+			yield {
+				't': t,
+				'role': 'tool',
+				'name': det.get('toolName') or e.get('title'),
+				'input': det.get('input') or {},
+			}
+			out = (e.get('state') or {}).get('outputText')
+			if out:
+				yield {'t': t, 'role': 'result', 'text': str(out)}
 
 
 def tool_line(e):
@@ -308,8 +340,14 @@ def resolve(prefix):
 		sys.exit(f'transcript: no session starts with {prefix}')
 	if len(ids) > 1:
 		sys.exit(f'transcript: {prefix} matches {len(ids)} sessions: {" ".join(sorted(i[:12] for i in ids))}')
-	# Main transcript first, then its subagents.
-	return sorted(hits, key=lambda f: ('/subagents/' in f[2], f[2]))
+	# Main transcript first, then its subagents; a session copied into both cursor roots shows once (newest copy).
+	main, subs = {}, []
+	for f in hits:  # files() is newest first
+		if '/subagents/' in f[2]:
+			subs.append(f)
+		else:
+			main.setdefault(f[1], f)
+	return sorted([*main.values(), *subs], key=lambda f: ('/subagents/' in f[2], f[2]))
 
 
 def candidates(terms, regex, agent):
@@ -317,7 +355,13 @@ def candidates(terms, regex, agent):
 	all_files = files(agent)
 	if regex or not terms or not shutil.which('grep'):
 		return all_files
-	roots = [r for a, r in ROOTS.items() if (not agent or a == agent) and os.path.isdir(r)]
+	roots = [
+		r
+		for a, rs in ROOTS.items()
+		if not agent or a == agent
+		for r in (rs if isinstance(rs, list) else [rs])
+		if os.path.isdir(r)
+	]
 	if not roots:
 		return []
 	r = subprocess.run(

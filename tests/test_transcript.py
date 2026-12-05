@@ -108,7 +108,28 @@ class Transcript(unittest.TestCase):
 
 		# Vibe: CURRENT names a generation, whose manifest lists the history chunks in order.
 		v = f'{d}/vibe/logs/session/unified/{VIBE_SID}'
-		write_json(f'{v}/CURRENT', {'generation': '0000000000000002', 'session_id': VIBE_SID})
+		write_json(f'{v}/CURRENT', {'generation': '0000000000000002', 'session_id': VIBE_SID, 'snapshot_sequence': 5})
+		# The running turn: records past the snapshot's sequence live only in the journal.
+		reply = {'type': 'message', 'role': 'assistant', 'createdAt': 1795475700000}
+		jsonl(
+			f'{v}/journal/0000000000000001.jsonl',
+			[
+				{
+					'type': 'projection_delta',
+					'sequence': 4,
+					'payload': {
+						'delta': [{'op': 'append_entry', 'entry': {**reply, 'id': 'm1', 'content': 'old copy'}}]
+					},
+				},
+				{
+					'type': 'projection_delta',
+					'sequence': 6,
+					'payload': {
+						'delta': [{'op': 'append_entry', 'entry': {**reply, 'id': 'm2', 'content': 'Speed test done.'}}]
+					},
+				},
+			],
+		)
 		write_json(
 			f'{v}/meta.json', {'start_time': '2026-11-23T23:11:43+00:00', 'environment': {'working_directory': '/net'}}
 		)
@@ -174,7 +195,10 @@ class Transcript(unittest.TestCase):
 		self.assertIn('/net  check the slow internet', self.run_t('sessions', '-a', 'vibe').stdout)
 		self.assertIn('2026-11-23 23:12  vibe', self.run_t('find', 'slow', '-a', 'vibe').stdout)
 		self.assertIn('0% loss', self.run_t('find', 'packets', '--role', 'result').stdout)
-		self.assertIn('Running diagnostics.', self.run_t('show', VIBE_SID[:8]).stdout)
+		shown = self.run_t('show', VIBE_SID[:8]).stdout
+		self.assertIn('Running diagnostics.', shown)
+		self.assertIn('Speed test done.', shown, 'a turn still running shows from the journal')
+		self.assertNotIn('old copy', shown, 'journal records the snapshot holds are not repeated')
 		self.assertIn('--- command\nping -c 5 8.8.8.8', self.run_t('tools', VIBE_SID[:8], '--full').stdout)
 
 	def test_show_and_tools_by_prefix(self):
