@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.0.4] - 00:06 CET 06-12-2026
+
+### Changed
+
+- `webshot` runs the browser in its sandbox. Where the sandbox cannot start, it prints a warning and runs without it.
+
+### Fixed
+
+- `transcript` and `webshot` show control characters from session and page text as symbols, so that text cannot drive the terminal.
+- `on HOST get` unpacks only the files asked for.
+- `on HOST get` with several files given by relative paths copies all of them.
+
 ## [1.0.3] - 18:27 CET 05-12-2026
 
 ### Fixed
@@ -39,6 +51,7 @@
 - `jshape`, `mdfmt` and `nbdump`: JSON structure, Markdown tables laid out like JetBrains IDEs, notebook cells and errors.
 - `postmortem`: after a freeze, crash or power-off, shows how the last boot ended, the last write on each disk, files whose data never reached the disk, the logs before the end, and the logins and agent sessions still open.
 
+[1.0.4]: https://github.com/MattFor/agent-tools/releases/tag/v1.0.4
 [1.0.3]: https://github.com/MattFor/agent-tools/releases/tag/v1.0.3
 [1.0.2]: https://github.com/MattFor/agent-tools/releases/tag/v1.0.2
 [1.0.1]: https://github.com/MattFor/agent-tools/releases/tag/v1.0.1
