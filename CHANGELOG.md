@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.0.3] - 18:27 CET 05-12-2026
+
+### Fixed
+
+- `postmortem` scans the whole boot for the last writes, and reads the logs and agent sessions before the last write it finds. A freeze left for hours before the reboot now shows them too.
+- `postmortem` always shows kernel lines and warnings, and folds repeated messages that differ only in addresses or ids.
+- `transcript sessions --at` also lists sessions resumed since that time.
+
 ## [1.0.2] - 18:14 CET 05-12-2026
 
 ### Fixed
@@ -31,6 +39,7 @@
 - `jshape`, `mdfmt` and `nbdump`: JSON structure, Markdown tables laid out like JetBrains IDEs, notebook cells and errors.
 - `postmortem`: after a freeze, crash or power-off, shows how the last boot ended, the last write on each disk, files whose data never reached the disk, the logs before the end, and the logins and agent sessions still open.
 
+[1.0.3]: https://github.com/MattFor/agent-tools/releases/tag/v1.0.3
 [1.0.2]: https://github.com/MattFor/agent-tools/releases/tag/v1.0.2
 [1.0.1]: https://github.com/MattFor/agent-tools/releases/tag/v1.0.1
 [1.0.0]: https://github.com/MattFor/agent-tools/releases/tag/v1.0.0
