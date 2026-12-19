@@ -128,6 +128,19 @@ class Mdfmt(unittest.TestCase):
 		self.assertEqual(self.run_mdfmt('--check', path).returncode, 0)
 		os.remove(path)
 
+	def test_skips_a_file_that_is_not_text(self):
+		fd, path = tempfile.mkstemp(suffix='.md')
+		data = b'\x00GITCRYPT\x00\x90\xff'
+		with os.fdopen(fd, 'wb') as f:
+			f.write(data)
+		for args in (('--check', path), (path,)):
+			r = self.run_mdfmt(*args)
+			self.assertEqual((r.returncode, r.stdout), (0, ''))
+			self.assertIn('skipped', r.stderr)
+		with open(path, 'rb') as f:
+			self.assertEqual(f.read(), data)
+		os.remove(path)
+
 	def test_hook(self):
 		fd, path = tempfile.mkstemp(suffix='.md')
 		with os.fdopen(fd, 'w') as f:

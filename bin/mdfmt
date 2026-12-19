@@ -231,8 +231,13 @@ def run_hook(agent):
 
 
 def format_file(path, check, quiet=False):
-	with open(path, encoding='utf-8') as f:
-		old = f.read()
+	try:
+		with open(path, encoding='utf-8') as f:
+			old = f.read()
+	except UnicodeDecodeError:  # an encrypted or binary file with a .md name
+		if not quiet:
+			print(f'mdfmt: {path}: not UTF-8 text, skipped', file=sys.stderr)
+		return False
 	new = fmt(old)
 	if new == old:
 		return False
