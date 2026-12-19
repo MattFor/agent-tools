@@ -94,6 +94,20 @@ def alive(pid, n):
 	return f':{n}' in args or f'--display=:{n}' in args
 
 
+def read_line(fd, secs):
+	"""What the writer sends up to its newline; b'' on EOF or timeout."""
+	end, buf = time.monotonic() + secs, b''
+	while not buf.endswith(b'\n'):
+		left = end - time.monotonic()
+		if left <= 0 or not select.select([fd], [], [], left)[0]:
+			return b''
+		part = os.read(fd, 16)
+		if not part:
+			return b''
+		buf += part
+	return buf.strip()
+
+
 def up(size):
 	if not re.fullmatch(r'\d+x\d+', size):
 		die(f'size must be WxH, got {size!r}', 2)
@@ -118,7 +132,8 @@ def up(size):
 			start_new_session=True,
 		)
 		os.close(w)
-		ready = select.select([r], [], [], 10)[0] and os.read(r, 16).strip()
+		# Xvfb writes the number and its newline apart, and dies if the pipe closes between them.
+		ready = read_line(r, 10)
 		os.close(r)
 		if ready:
 			os.replace(tmp, f'{base}/{n}.log')

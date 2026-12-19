@@ -30,6 +30,44 @@ def xvfb_running(disp):
 	return False
 
 
+class DisplayFd(unittest.TestCase):
+	def test_waits_for_the_newline(self):
+		import importlib.machinery
+		import importlib.util
+		import threading
+		import time
+
+		loader = importlib.machinery.SourceFileLoader('xlab_mod', BIN)
+		spec = importlib.util.spec_from_loader('xlab_mod', loader)
+		assert spec is not None
+		mod = importlib.util.module_from_spec(spec)
+		loader.exec_module(mod)
+		r, w = os.pipe()
+		late = []
+
+		def writer():
+			# as Xvfb does: the number, then the newline in a second write
+			os.write(w, b'93')
+			time.sleep(0.3)
+			try:
+				os.write(w, b'\n')
+			except OSError as e:
+				late.append(e)
+			os.close(w)
+
+		t = threading.Thread(target=writer)
+		t.start()
+		got = mod.read_line(r, 5)
+		os.close(r)
+		t.join()
+		self.assertEqual(got, b'93')
+		self.assertEqual(late, [])
+		r, w = os.pipe()
+		os.close(w)
+		self.assertEqual(mod.read_line(r, 5), b'')
+		os.close(r)
+
+
 class Refusals(unittest.TestCase):
 	def test_no_input_on_real_display(self):
 		r = xlab('input', '-d', ':0', 'click', '1', '1')
