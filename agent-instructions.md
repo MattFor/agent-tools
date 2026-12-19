@@ -20,6 +20,10 @@ Use these instead of writing the same heredoc, loop or ssh line again. Each has 
 - **GUI apps** on a private X display: `eval "$(xlab up 1280x800)"` (also routes sound to a null sink), start
   the app, `xlab win PATTERN`, `xlab input -w PATTERN click X Y type text key Return`,
   `xlab shot -w PATTERN --crop WxH+X+Y out.png`, `xlab down`.
+- **Android phones and emulators**: `droid devices | sh CMD | shot out.png | ui [REGEX] | tap X Y | tap --text REGEX |
+  key BACK | type TEXT | app PKG | start|stop PKG | grant PKG PERM | apk PKG DIR | install APK… [--obb FILE…] |
+  log PKG [--fatal] | fps PKG | pair | connect | emu` (`-s SERIAL`, `--user N`). With no device here it runs on
+  `$DROID_RELAY`; it stops an adb server it started. Not a hand-typed `adb … shell` line.
 - **Web pages**: `webshot URL out.png [--size WxH] [--full] [--mobile] [--dark] [--wait MS]
 [--wait-for CSS] [--click CSS] [--type CSS TEXT] [--timeout S]`,
   `webshot URL --eval 'JS'`; always reports status, console errors and page exceptions.

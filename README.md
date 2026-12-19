@@ -18,6 +18,7 @@ person can use them alike.
 | `waitfor`       | `until …; do sleep` loops: HTTP, port, process, log line, file, GitHub Actions run, any command or shell string.                                                                                                              |
 | `tui`           | Driving a TUI in a private tmux server: start, keys, type, wait for text, screen, stop.                                                                                                                                       |
 | `xlab`          | Xvfb + window manager + xdotool + ImageMagick sequences for GUI tests on a private display, sound to a null sink.                                                                                                             |
+| `droid`         | Hand-typed adb lines for a phone or emulator: find the device here or on a relay machine, shell, screenshots, taps by on-screen text, app details, installs, crash logs, frame rate, emulators.                               |
 | `webshot`       | Hand-written CDP drivers: screenshot, click, type, evaluate JS; always reports status, console errors and page exceptions.                                                                                                    |
 | `check`         | Hand-chained `fmt && clippy && test \| tail` runs: detects each toolchain in a repo and runs its format, lint and test steps with one line per step.                                                                          |
 | `reclaim`       | Ad-hoc `du`/`find` hunts for disk space: ranks build dirs, venvs, caches and old downloads with the command that frees each. Never deletes.                                                                                   |
@@ -34,7 +35,7 @@ person can use them alike.
 ## Requirements
 
 Python 3.11+ (stdlib only). Per tool: `on` needs ssh; `tui` needs tmux; `xlab` needs Xvfb, xdotool,
-xwininfo, ImageMagick and optionally xfwm4 and pactl; `webshot` needs Node 22+ and a Chromium (Playwright's
+xwininfo, ImageMagick and optionally xfwm4 and pactl; `droid` needs adb (Android platform-tools); `webshot` needs Node 22+ and a Chromium (Playwright's
 `chrome-headless-shell`, `chromium` or `google-chrome`); `waitfor ci` and `gh-dependabot` need `gh`; `forge-diff` needs `gh` and `tea` or a `CODEBERG_TOKEN`; `postmortem` needs GNU find and reads disk health with `nvme-cli` as root; `claude-usage` needs a Claude Code login (`~/.claude/.credentials.json`).
 
 ## Install

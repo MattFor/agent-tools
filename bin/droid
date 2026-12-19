@@ -1,0 +1,600 @@
+#!/usr/bin/env python3
+"""droid: drive an Android phone or emulator over adb: find it, run commands, read the screen, tap, install, read logs.
+
+	droid devices                             serial, state, model, Android release, ABIs, route (local or relay)
+	droid sh CMD...                           run CMD in the device shell (one shell string); stdin and exit code pass through
+	droid shot FILE.png [--wait SECS]         screenshot, print "FILE WxH BYTESB"
+	droid ui [REGEX]                          what is on screen with a text, as "X Y  TEXT" (X Y: the centre to tap)
+	droid tap X Y | tap --text REGEX          tap a point, or the one element whose text matches REGEX (case ignored)
+	droid swipe X1 Y1 X2 Y2 [MS]              swipe in MS milliseconds (the same point twice: a long press)
+	droid key NAME...                         key events: BACK HOME ENTER APP_SWITCH POWER ... or a key code
+	droid type TEXT                           type TEXT into the focused field
+	droid app PKG                             version, SDK levels, ABI, installer, flags, users, APKs, data and OBB folders
+	droid start PKG | stop PKG                open its launcher activity | force-stop it
+	droid grant PKG PERMISSION...             grant runtime permissions (CAMERA means android.permission.CAMERA)
+	droid apk PKG DIR                         copy its APKs and OBB files into DIR, print their sha256
+	droid install APK... [--obb FILE...]      install (several APKs: one split install); put OBB files in place and check them
+	droid log PKG [--fatal] [--since SECS]    logcat of its processes; --fatal: crashes, ANRs and fatal signals, also of ended ones
+	droid fps PKG [SECS]                      frames per second its surface showed over SECS (default 4), display refresh rate
+	droid pair HOST:PORT CODE                 pair for wireless debugging (address and code of the pairing dialog)
+	droid connect HOST:PORT                   connect to a paired device (address of the wireless debugging screen)
+	droid emu list | start AVD [--window] [-t 300] | stop AVD    emulators: no window, no sound unless --window
+	droid kill-server                         stop the adb server
+
+A device command takes -s SERIAL (or $ANDROID_SERIAL; not needed with one device) and --user N (default 0: with a
+second user, such as a work profile or a secure folder, a call without a user is ambiguous).
+Settings come from the environment or ~/.config/droid/config (KEY=value lines):
+	ADB=PATH            the adb to run (default: adb on PATH, then $ANDROID_HOME or $ANDROID_SDK_ROOT platform-tools)
+	DROID_RELAY=PREFIX  a command prefix that runs its last argument on another machine (ssh host). When this machine
+	                    sees no device, the same droid command runs there; files travel over the same connection.
+An adb server that droid had to start is stopped when the command ends (an idle one holds the USB device and
+keeps polling); --keep-server leaves it, and so do pair, connect and emu start. A server that already ran is left alone.
+Exit codes: 0 ok, 1 error, 2 usage, 124 timeout, 127 no adb.
+"""
+
+import argparse
+import atexit
+import contextlib
+import hashlib
+import html
+import io
+import os
+import re
+import shlex
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import types
+
+RUN = types.SimpleNamespace(adb=None, started=False)  # the adb to run; this run started its server
+WIRELESS = re.compile(r'adb-(.+)-\w+\._adb-tls-connect\._tcp')
+OBB = re.compile(r'(?:main|patch)\.\d+\.([\w.]+)\.obb')
+NODE = re.compile(r'<node\b[^>]*>')
+ATTR = re.compile(r'([\w:-]+)="([^"]*)"')
+BOUNDS = re.compile(r'\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]')
+# threadtime: "12-19 12:39:01.123  1234  1250 E Tag     : text"
+LOGLINE = re.compile(r'\S+\s+\S+\s+(\d+)\s+\d+\s+([VDIWEF])\s+(.*?)\s*: ')
+FATAL = re.compile(r'FATAL EXCEPTION|Fatal signal|ANR in |has died|Force finishing|>>> .* <<<')
+CRASH_TAGS = ('AndroidRuntime', 'DEBUG')
+
+
+def die(msg, code=1):
+	print(f'droid: {msg}', file=sys.stderr)
+	sys.exit(code)
+
+
+def config():
+	path = os.path.join(os.environ.get('XDG_CONFIG_HOME') or os.path.expanduser('~/.config'), 'droid', 'config')
+	cfg = {}
+	with contextlib.suppress(OSError), open(path) as f:
+		for line in f:
+			k, eq, v = line.strip().partition('=')
+			if eq and not k.startswith('#'):
+				cfg[k.strip()] = v.strip().strip('\'"')
+	return {k: os.environ.get(k) or cfg.get(k, '') for k in ('ADB', 'DROID_RELAY')}
+
+
+def find_adb(name):
+	if name:
+		return shutil.which(os.path.expanduser(os.path.expandvars(name)))
+	sdks = [os.environ[v] for v in ('ANDROID_HOME', 'ANDROID_SDK_ROOT') if os.environ.get(v)]
+	return shutil.which('adb') or next(filter(None, (shutil.which(f'{s}/platform-tools/adb') for s in sdks)), None)
+
+
+def server_runs():
+	# ponytail: looks at the default TCP port only; a server on $ADB_SERVER_SOCKET counts as "not running".
+	port = int(os.environ.get('ANDROID_ADB_SERVER_PORT') or 5037)
+	try:
+		socket.create_connection(('127.0.0.1', port), 0.5).close()
+	except OSError:
+		return False
+	return True
+
+
+@atexit.register
+def stop_server():
+	if RUN.started and RUN.adb:
+		subprocess.run([RUN.adb, 'kill-server'], capture_output=True, check=False)
+
+
+def adb(*args, check=True, text=True, stdin=None):
+	# Device output (logcat, a file name) is not always UTF-8.
+	enc = {'encoding': 'utf-8', 'errors': 'replace'} if text else {}
+	r = subprocess.run([RUN.adb, *args], capture_output=True, check=False, stdin=stdin, **enc)
+	if check and r.returncode:
+		err = r.stderr or r.stdout
+		die((err if text else err.decode(errors='replace')).strip() or f'adb {args[0]}: exit {r.returncode}')
+	return r
+
+
+def devices(wait):
+	"""[(serial, state)] from the local adb server. Starting one is noted, so that the exit stops it."""
+	if not RUN.adb:
+		return []
+	cold = not server_runs()
+	RUN.started = RUN.started or cold
+	end = time.monotonic() + (wait if cold else 0)
+	while True:
+		out = adb('devices').stdout.split('\n')
+		rows = [tuple(x.split('\t')[:2]) for x in out if '\t' in x]
+		# A fresh server needs a moment to see a USB device and longer to find a wireless one.
+		if any(st == 'device' for _, st in rows) or time.monotonic() >= end:
+			return rows
+		time.sleep(0.5)
+
+
+def relay(prefix, argv, **kw):
+	# ssh skips the profile, so a droid linked into ~/.local/bin would not be found.
+	cmd = 'export PATH="$HOME/.local/bin:$PATH"; DROID_RELAYED=1 exec droid ' + shlex.join(argv)
+	return subprocess.run(['sh', '-c', prefix + ' "$1"', 'droid', cmd], check=False, **kw)
+
+
+def sha256(path):
+	with open(path, 'rb') as f:
+		return hashlib.file_digest(f, 'sha256').hexdigest()
+
+
+def list_files(folder):
+	for name in sorted(os.listdir(folder)):
+		print(f'{sha256(os.path.join(folder, name))}  {name}')
+
+
+def png_summary(name, data):
+	if data[:8] != b'\x89PNG\r\n\x1a\n':
+		die('the device gave no picture (a locked or protected screen?)')
+	w, h = struct.unpack('>II', data[16:24])
+	return f'{name} {w}x{h} {len(data)}B'
+
+
+def ui_nodes(xml):
+	"""(x, y, text) for every node of a uiautomator dump that has a text or a description; x y is its centre."""
+	out = []
+	for node in NODE.findall(xml):
+		at = {k: html.unescape(v) for k, v in ATTR.findall(node)}
+		label, m = at.get('text') or at.get('content-desc'), BOUNDS.fullmatch(at.get('bounds', ''))
+		if label and m:
+			x1, y1, x2, y2 = map(int, m.groups())
+			out.append(((x1 + x2) // 2, (y1 + y2) // 2, ' '.join(label.split())))
+	return out
+
+
+def frame_rate(dump):
+	"""(frames, fps, display Hz) from `dumpsys SurfaceFlinger --latency`: the refresh period in ns, then one frame a line."""
+	lines = dump.strip().split('\n')
+	period = int(lines[0]) if lines[0].strip().isdigit() else 0
+	rows = [x.split() for x in lines[1:]]
+	# Column 2 is when the frame reached the screen: 0 for an unused slot, INT64_MAX for a frame still waiting.
+	t = sorted(int(c[1]) for c in rows if len(c) == 3 and c[1].isdigit() and 0 < int(c[1]) < 2**62)
+	fps = (len(t) - 1) * 1e9 / (t[-1] - t[0]) if len(t) > 1 and t[-1] > t[0] else 0.0
+	return len(t), fps, 1e9 / period if period else 0.0
+
+
+def fatal_lines(log, pkg, pids):
+	"""Crash, ANR and fatal-signal lines of pkg from a threadtime logcat, also when its process has ended."""
+	lines, pids = log.split('\n'), set(pids)
+	for x in lines:
+		if pkg in x:
+			m = LOGLINE.match(x)
+			# The crashing process and crash_dump name the package in their own lines; the system names its pid.
+			if m and m[3] in CRASH_TAGS:
+				pids.add(m[1])
+			pids.update(re.findall(r'(?:PID:|pid:?|Start proc) (\d+)', x))
+	out = []
+	for x in lines:
+		m = LOGLINE.match(x)
+		mine = m and m[1] in pids and (m[2] == 'F' or m[3] in CRASH_TAGS or FATAL.search(x))
+		if mine or (pkg in x and FATAL.search(x)):
+			out.append(x)
+	return out
+
+
+def app_info(pkg, dump, paths, folders):
+	"""Lines for `droid app` from `dumpsys package`, `pm path` and `ls -ld` output."""
+	if f'Package [{pkg}]' not in dump:
+		die(f'{pkg} is not installed')
+
+	def one(rx, default='?'):
+		m = re.search(rx, dump)
+		return m[1] if m else default
+
+	flags = one(r'(?:pkgFlags|flags)=\[([^\]]*)\]', '').split()
+	rows = [
+		('package', pkg),
+		('version', one(r'versionName=(\S+)') + ' (' + one(r'versionCode=(\d+)') + ')'),
+		('sdk', 'min ' + one(r'minSdk=(\d+)') + ', target ' + one(r'targetSdk=(\d+)')),
+		('abi', one(r'primaryCpuAbi=(\S+)')),
+		('installer', one(r'installerPackageName=(\S+)', 'none')),
+		('debuggable', 'yes' if 'DEBUGGABLE' in flags else 'no'),
+		('allowBackup', 'yes' if 'ALLOW_BACKUP' in flags else 'no'),
+		('users', ', '.join(re.findall(r'User (\d+):[^\n]*installed=true', dump)) or '?'),
+		*(('apk', p.removeprefix('package:')) for p in paths.split()),
+		*(('storage', x) for x in folders.strip().split('\n') if x),
+	]
+	return [f'{k:<12}{v}' for k, v in rows]
+
+
+def pkg_type(s):
+	if not re.fullmatch(r'[A-Za-z][\w.]*', s):
+		raise argparse.ArgumentTypeError('not a package name')
+	return s
+
+
+def word_type(s):
+	if not re.fullmatch(r'[\w.][\w.-]*', s):
+		raise argparse.ArgumentTypeError('letters, digits, _ . and - only')
+	return s
+
+
+def emulator_bin():
+	sdks = [os.environ[v] for v in ('ANDROID_HOME', 'ANDROID_SDK_ROOT') if os.environ.get(v)]
+	if RUN.adb:
+		sdks.append(os.path.dirname(os.path.dirname(os.path.realpath(RUN.adb))))
+	found = shutil.which('emulator') or next(filter(None, (shutil.which(f'{s}/emulator/emulator') for s in sdks)), None)
+	return found or die('emulator not found: put it on PATH or set ANDROID_HOME', 127)
+
+
+def running_avds(wait=0):
+	"""{avd name: serial} of the emulators the adb server sees."""
+	out = {}
+	for serial, _ in devices(wait):
+		if serial.startswith('emulator-'):
+			name = adb('-s', serial, 'emu', 'avd', 'name', check=False).stdout.split('\n')[0].strip()
+			out[name or serial] = serial
+	return out
+
+
+def emu(a):
+	if a.action == 'list':
+		run = running_avds(6)
+		for name in subprocess.run(
+			[emulator_bin(), '-list-avds'], capture_output=True, text=True, check=False
+		).stdout.split():
+			print(f'{name}  {run.get(name, "stopped")}')
+		return
+	if not a.avd:
+		die(f'emu {a.action} needs an AVD name (droid emu list)', 2)
+	run = running_avds()
+	if a.action == 'stop':
+		if a.avd not in run:
+			die(f'{a.avd} is not running')
+		adb('-s', run[a.avd], 'emu', 'kill')
+		print(f'stopped {a.avd}')
+		return
+	if a.avd in run:
+		print(run[a.avd])
+		return
+	exe, taken = emulator_bin(), set(run.values())
+	port = next((p for p in range(5554, 5586, 2) if f'emulator-{p}' not in taken), None) or die('no free emulator port')
+	flags = ['-no-audio', '-no-snapshot', '-no-boot-anim']
+	if not a.window:
+		flags += ['-no-window', '-gpu', 'swiftshader_indirect']
+	# Newer emulators ask about usage metrics; older ones refuse the flag.
+	if '-no-metrics' in subprocess.run([exe, '-help-all'], capture_output=True, text=True, check=False).stdout:
+		flags.append('-no-metrics')
+	state = os.path.join(os.environ.get('XDG_STATE_HOME') or os.path.expanduser('~/.local/state'), 'droid')
+	os.makedirs(state, exist_ok=True)
+	log = os.path.join(state, f'emu-{a.avd}.log')
+	with open(log, 'w') as f:
+		proc = subprocess.Popen(
+			[exe, '-avd', a.avd, '-port', str(port), *flags],
+			stdin=subprocess.DEVNULL,
+			stdout=f,
+			stderr=subprocess.STDOUT,
+			start_new_session=True,
+		)
+	serial, end = f'emulator-{port}', time.monotonic() + a.timeout
+	RUN.started = False  # the emulator goes on: the server that sees it stays
+	while adb('-s', serial, 'shell', 'getprop sys.boot_completed', check=False).stdout.strip() != '1':
+		if proc.poll() is not None:
+			with open(log) as f:
+				die(f'the emulator stopped: {"".join(f.readlines()[-3:]).strip()} ({log})')
+		if time.monotonic() >= end:
+			die(f'{serial} did not finish booting in {a.timeout:g}s; it still runs ({log})', 124)
+		time.sleep(2)
+	print(serial)
+
+
+def install(dev, a, folder=None):
+	files = sorted(os.path.join(folder, n) for n in os.listdir(folder)) if folder else a.files + a.obb
+	apks = [f for f in files if not f.endswith('.obb')]
+	obbs = [(f, OBB.fullmatch(os.path.basename(f))) for f in files if f.endswith('.obb')]
+	if bad := [f for f, m in obbs if not m]:
+		die(f'an OBB file is named main.VERSION.PACKAGE.obb or patch.VERSION.PACKAGE.obb, not {bad[0]}', 2)
+	if apks:
+		how = ['install'] if len(apks) == 1 else ['install-multiple']
+		adb(*dev, *how, '-r', '--user', str(a.user), *apks)
+		print(f'installed {" ".join(os.path.basename(f) for f in apks)}')
+	for f, m in obbs:
+		name, folder, want = os.path.basename(f), f'Android/obb/{m[1]}', str(os.path.getsize(f))
+		dest = f'/sdcard/{folder}/{name}'
+		adb(*dev, 'shell', f'mkdir -p /sdcard/{folder}', check=False)
+		adb(*dev, 'push', f, dest, check=False)
+		# A push into Android/obb can report success and write nothing: only the size on the device counts.
+		got = adb(*dev, 'shell', f'stat -c %s {dest}', check=False).stdout.strip()
+		if got != want:
+			# Android 11 keeps the shell out of Android/obb. Where su works (an emulator), write below the mount.
+			tmp, real = f'/data/local/tmp/{name}', f'/data/media/{a.user}/{folder}'
+			own = f'chown -R $(stat -c %u /data/user/{a.user}/{m[1]}):ext_obb_rw {real} && chmod 2770 {real}'
+			script = (
+				f'mkdir -p {real} && cp {tmp} {real}/ && {own} && chmod 660 {real}/{name}; stat -c %s {real}/{name}'
+			)
+			adb(*dev, 'push', f, tmp, check=False)
+			got = adb(*dev, 'shell', f'su 0 sh -c {shlex.quote(script)}; rm -f {tmp}', check=False).stdout.strip()
+		if got != want:
+			die(f'{dest} did not arrive: this Android keeps adb out of Android/obb, and the device has no root')
+		print(f'obb {dest} {got}B')
+
+
+def device_command(a, dev):
+	"""dev: the adb arguments that pick the device."""
+	user = str(a.user)
+
+	def sh(script, check=True):
+		return adb(*dev, 'shell', script, check=check).stdout
+
+	if a.cmd == 'sh':
+		if not a.command:
+			die('sh needs a command', 2)
+		sys.exit(subprocess.call([RUN.adb, *dev, 'shell', ' '.join(a.command)]))
+	elif a.cmd == 'shot':
+		time.sleep(a.wait)
+		data = adb(*dev, 'exec-out', 'screencap', '-p', text=False).stdout
+		summary = png_summary(a.file, data)
+		if a.file == '-':
+			sys.stdout.buffer.write(data)
+		else:
+			with open(a.file, 'wb') as f:
+				f.write(data)
+			print(summary)
+	elif a.cmd in ('ui', 'tap') and (a.cmd == 'ui' or a.text):
+		tmp = '/data/local/tmp/droid-ui.xml'
+		nodes = ui_nodes(sh(f'uiautomator dump {tmp} >/dev/null 2>&1; cat {tmp}; rm -f {tmp}'))
+		try:
+			rx = re.compile((a.regex if a.cmd == 'ui' else a.text) or '', re.IGNORECASE)
+		except re.error as e:
+			die(f'bad REGEX: {e}', 2)
+		hits = [n for n in nodes if rx.search(n[2])]
+		if a.cmd == 'ui':
+			print('\n'.join(f'{x} {y}  {t}' for x, y, t in hits))
+		elif len(hits) != 1:
+			found = '; '.join(f'{x} {y} {t}' for x, y, t in hits) or 'nothing'
+			die(f'{a.text!r} matches {len(hits)} elements, need one: {found}')
+		else:
+			x, y, t = hits[0]
+			sh(f'input tap {x} {y}')
+			print(f'tapped {x} {y}  {t}')
+	elif a.cmd == 'tap':
+		if len(a.xy) != 2:
+			die('tap needs X Y or --text REGEX', 2)
+		sh(f'input tap {a.xy[0]} {a.xy[1]}')
+	elif a.cmd == 'swipe':
+		sh('input swipe ' + ' '.join(map(str, a.points)))
+	elif a.cmd == 'key':
+		for k in a.keys:
+			sh('input keyevent ' + (k if k.isdigit() or k.startswith('KEYCODE_') else f'KEYCODE_{k.upper()}'))
+	elif a.cmd == 'type':
+		sh('input text ' + shlex.quote(a.text.replace(' ', '%s')))
+	elif a.cmd == 'app':
+		dump = sh(f'dumpsys package {a.pkg}')
+		paths = sh(f'pm path --user {user} {a.pkg}', check=False)
+		ext = f'/sdcard/Android/data/{a.pkg} /sdcard/Android/data/{a.pkg}/files /sdcard/Android/obb/{a.pkg}'
+		print(
+			'\n'.join(
+				app_info(
+					a.pkg,
+					dump,
+					paths,
+					sh(f'ls -ld {ext} 2>/dev/null; ls -l /sdcard/Android/obb/{a.pkg}/* 2>/dev/null', check=False),
+				)
+			)
+		)
+	elif a.cmd == 'start':
+		find = f'cmd package resolve-activity --brief --user {user} -c android.intent.category.LAUNCHER {a.pkg}'
+		name = sh(find, check=False).strip().split('\n')[-1]
+		if '/' not in name:
+			die(f'{a.pkg} has no launcher activity for user {user} (droid app {a.pkg})')
+		sh(f'am start --user {user} -n {shlex.quote(name)}')
+		print(f'started {name}')
+	elif a.cmd == 'stop':
+		sh(f'am force-stop --user {user} {a.pkg}')
+	elif a.cmd == 'grant':
+		for p in a.permissions:
+			sh(f'pm grant --user {user} {a.pkg} {p if "." in p else "android.permission." + p}')
+	elif a.cmd == 'apk':
+		with contextlib.ExitStack() as stack:
+			out = stack.enter_context(tempfile.TemporaryDirectory()) if a.dir == '-' else a.dir
+			os.makedirs(out, exist_ok=True)
+			paths = [p.removeprefix('package:') for p in sh(f'pm path --user {user} {a.pkg}', check=False).split()]
+			if not paths:
+				die(f'{a.pkg} is not installed for user {user}')
+			obb = adb(*dev, 'shell', f'ls -d /sdcard/Android/obb/{a.pkg}/*.obb', check=False)
+			if 'denied' in obb.stdout + obb.stderr:
+				print(f'droid: this Android keeps adb out of Android/obb/{a.pkg}: no OBB copied', file=sys.stderr)
+			paths += obb.stdout.split() if obb.returncode == 0 else []
+			for p in paths:
+				adb(*dev, 'pull', p, os.path.join(out, os.path.basename(p)))
+			if a.dir == '-':
+				with tarfile.open(fileobj=sys.stdout.buffer, mode='w|') as tar:
+					tar.add(out, arcname='.')
+			else:
+				list_files(out)
+	elif a.cmd == 'install':
+		if a.files == ['-']:
+			with tempfile.TemporaryDirectory() as d:
+				with tarfile.open(fileobj=sys.stdin.buffer, mode='r|') as tar:
+					tar.extractall(d, filter='data')
+				install(dev, a, d)
+		else:
+			install(dev, a)
+	elif a.cmd == 'log':
+		pids = sh(f'pidof {a.pkg}', check=False).split()
+		since = ''
+		if a.since:
+			since = f'''-T "$(date -d @$(($(date +%s) - {a.since})) '+%m-%d %H:%M:%S.000')"'''
+		if a.fatal:
+			log = sh(f'logcat -d -v threadtime -b main,system,crash {since}')
+			print('\n'.join(fatal_lines(log, a.pkg, pids)))
+		elif not pids:
+			die(f'{a.pkg} is not running (--fatal reads the crashes of ended processes)')
+		else:
+			sys.stdout.write(sh(f'for p in {" ".join(pids)}; do logcat -d -v threadtime --pid=$p {since}; done'))
+	elif a.cmd == 'fps':
+		sf = 'dumpsys SurfaceFlinger'
+		script = (
+			f'L=$({sf} --list | grep -F {a.pkg}); [ -n "$L" ] || exit 0; '
+			f'echo "$L" | while IFS= read -r l; do {sf} --latency-clear "$l"; done; sleep {a.secs}; '
+			f'echo "$L" | while IFS= read -r l; do echo "== $l"; {sf} --latency "$l"; done'
+		)
+		best = (0, 0.0, 0.0, '')
+		for block in sh(script).split('== ')[1:]:
+			layer, _, dump = block.partition('\n')
+			best = max(best, (*frame_rate(dump), layer))
+		if best[0] < 2:
+			die(f'{a.pkg} showed no frames in {a.secs:g}s (is it on screen and drawing?)')
+		print(f'{best[1]:.1f} fps  ({best[0]} frames)  display {best[2]:.1f} Hz  {best[3]}')
+
+
+def via_relay(a, prefix, argv):
+	"""Run the command on the relay. Files it reads or writes travel as a stream over the same connection."""
+	common = [*(['-s', a.serial] if a.serial else []), '--user', str(a.user)]
+	if a.cmd == 'shot' and a.file != '-':
+		r = relay(prefix, ['shot', '-', '--wait', str(a.wait), *common], stdout=subprocess.PIPE)
+		if r.returncode == 0:
+			summary = png_summary(a.file, r.stdout)
+			with open(a.file, 'wb') as f:
+				f.write(r.stdout)
+			print(summary)
+	elif a.cmd == 'apk' and a.dir != '-':
+		r = relay(prefix, ['apk', a.pkg, '-', *common], stdout=subprocess.PIPE)
+		if r.returncode == 0:
+			os.makedirs(a.dir, exist_ok=True)
+			with tarfile.open(fileobj=io.BytesIO(r.stdout)) as tar:
+				tar.extractall(a.dir, filter='data')
+			list_files(a.dir)
+	elif a.cmd == 'install' and a.files != ['-']:
+		with tempfile.TemporaryFile() as tmp:
+			with tarfile.open(fileobj=tmp, mode='w') as tar:
+				for f in a.files + a.obb:
+					tar.add(f, arcname=os.path.basename(f))
+			tmp.seek(0)
+			r = relay(prefix, ['install', '-', *common], stdin=tmp)
+	else:
+		r = relay(prefix, argv)
+	return r.returncode
+
+
+def main():
+	ap = argparse.ArgumentParser(
+		description=__doc__.split('\n')[0], formatter_class=argparse.RawDescriptionHelpFormatter
+	)
+	ap.epilog = __doc__.split('\n', 2)[2]
+	keep = argparse.ArgumentParser(add_help=False)
+	keep.add_argument('--keep-server', action='store_true')
+	dev = argparse.ArgumentParser(add_help=False, parents=[keep])
+	dev.add_argument('-s', '--serial')
+	dev.add_argument('--user', type=int, default=0)
+	sp = ap.add_subparsers(dest='cmd', required=True)
+	sp.add_parser('devices', parents=[keep])
+	sp.add_parser('sh', parents=[dev]).add_argument('command', nargs=argparse.REMAINDER)
+	p = sp.add_parser('shot', parents=[dev])
+	p.add_argument('file')
+	p.add_argument('--wait', type=float, default=0)
+	sp.add_parser('ui', parents=[dev]).add_argument('regex', nargs='?')
+	p = sp.add_parser('tap', parents=[dev])
+	p.add_argument('xy', nargs='*', type=int)
+	p.add_argument('--text', metavar='REGEX')
+	sp.add_parser('swipe', parents=[dev]).add_argument('points', nargs='+', type=int)
+	sp.add_parser('key', parents=[dev]).add_argument('keys', nargs='+', type=word_type)
+	sp.add_parser('type', parents=[dev]).add_argument('text')
+	for name in ('app', 'start', 'stop'):
+		sp.add_parser(name, parents=[dev]).add_argument('pkg', type=pkg_type)
+	p = sp.add_parser('grant', parents=[dev])
+	p.add_argument('pkg', type=pkg_type)
+	p.add_argument('permissions', nargs='+', type=word_type)
+	p = sp.add_parser('apk', parents=[dev])
+	p.add_argument('pkg', type=pkg_type)
+	p.add_argument('dir')
+	p = sp.add_parser('install', parents=[dev])
+	p.add_argument('files', nargs='*', metavar='APK')
+	p.add_argument('--obb', nargs='+', default=[], metavar='FILE')
+	p = sp.add_parser('log', parents=[dev])
+	p.add_argument('pkg', type=pkg_type)
+	p.add_argument('--fatal', action='store_true')
+	p.add_argument('--since', type=int, metavar='SECS')
+	p = sp.add_parser('fps', parents=[dev])
+	p.add_argument('pkg', type=pkg_type)
+	p.add_argument('secs', nargs='?', type=float, default=4)
+	p = sp.add_parser('pair', parents=[keep])
+	p.add_argument('address')
+	p.add_argument('code')
+	sp.add_parser('connect', parents=[keep]).add_argument('address')
+	p = sp.add_parser('emu', parents=[keep])
+	p.add_argument('action', choices=['list', 'start', 'stop'])
+	p.add_argument('avd', nargs='?', type=word_type)
+	p.add_argument('--window', action='store_true')
+	p.add_argument('-t', '--timeout', type=float, default=300)
+	sp.add_parser('kill-server')
+	a = ap.parse_args()
+	if a.cmd == 'install' and not a.files and not a.obb:
+		ap.error('install needs an APK or --obb FILE')
+	if a.cmd == 'swipe' and len(a.points) not in (4, 5):
+		ap.error('swipe takes X1 Y1 X2 Y2 [MS]')
+
+	cfg = config()
+	RUN.adb = find_adb(cfg['ADB'])
+	relayed = bool(os.environ.get('DROID_RELAYED'))
+	prefix = '' if relayed else cfg['DROID_RELAY']
+	try:
+		if a.cmd == 'devices':
+			for serial, state in devices(2 if prefix else 6):
+				info = ''
+				if state == 'device':
+					props = 'ro.product.model ro.build.version.release ro.product.cpu.abilist'
+					got = adb('-s', serial, 'shell', f'for p in {props}; do getprop $p; done', check=False).stdout
+					info = '  '.join(x.strip().replace(' ', '-') for x in got.strip().split('\n'))
+				print(f'{serial}  {state}  {info}  local'.replace('    ', '  '))
+			if prefix:
+				r = relay(prefix, ['devices'], stdout=subprocess.PIPE, text=True)
+				sys.stdout.write(re.sub(r'  local$', '  relay', r.stdout, flags=re.MULTILINE))
+			return
+		if a.cmd in ('emu', 'pair', 'connect', 'kill-server') and not RUN.adb:
+			die('adb not found: put it on PATH or set ADB in ~/.config/droid/config', 127)
+		if a.cmd == 'emu':
+			emu(a)
+		elif a.cmd in ('pair', 'connect'):
+			devices(0)
+			r = adb(a.cmd, a.address, *([a.code] if a.cmd == 'pair' else []), check=False)
+			print((r.stdout + r.stderr).strip())
+			# adb exits 0 on a refused connection.
+			ok = r.returncode == 0 and re.search(r'^(Successfully paired|(already )?connected to)', r.stdout)
+			RUN.started = False  # the connection lives in the server
+			sys.exit(0 if ok else 1)
+		elif a.cmd == 'kill-server':
+			print('stopped the adb server' if server_runs() and not adb('kill-server').returncode else 'no adb server')
+		else:
+			want = a.serial or os.environ.get('ANDROID_SERIAL')
+			ready = [s for s, st in devices(2 if prefix else 6) if st == 'device']
+			# A phone on USB with wireless debugging on is listed twice: keep its USB entry.
+			ready = [s for s in ready if not ((m := WIRELESS.fullmatch(s)) and m[1] in ready)]
+			if want in ready or (not want and len(ready) == 1):
+				device_command(a, ['-s', want or ready[0]])
+			elif not want and ready:
+				die(f'several devices, pick one with -s: {", ".join(ready)}', 2)
+			elif prefix:
+				sys.exit(via_relay(a, prefix, sys.argv[1:]))
+			elif not RUN.adb:
+				die('adb not found: put it on PATH or set ADB in ~/.config/droid/config', 127)
+			else:
+				die(f'no device{f" {want}" if want else ""} (droid devices; wireless: droid pair, droid connect)')
+	finally:
+		if a.cmd != 'kill-server' and getattr(a, 'keep_server', False):
+			RUN.started = False
+
+
+if __name__ == '__main__':
+	main()
