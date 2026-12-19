@@ -5,6 +5,8 @@
 
 Shortcut CLIs for coding agents, built from what agents kept re-writing in 110,000 real tool calls.
 
+![A terminal session: check runs ruff and the unit tests with one line each, subst shows the diff of a SEARCH/REPLACE edit, waitfor reports a server answering, and jshape prints the structure of a package.json](docs/images/session.png)
+
 ## Features
 
 Plain commands with plain-text output and exit codes, so Claude Code, Codex, Copilot CLI, Cursor or a
