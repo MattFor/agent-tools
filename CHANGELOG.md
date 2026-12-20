@@ -1,5 +1,34 @@
 # Changelog
 
+## [1.1.0] - 01:22 CET 20-12-2026
+
+### Added
+
+- `droid` drives an Android phone or emulator over adb: device list, shell, screenshots (`--scale` to resize), taps by on-screen text, app details, install with an OBB check, crash logs, frame rate, wireless pairing, headless emulators. With no device on this machine it runs on a relay machine.
+- `xlab input` has `drag` and `scroll` steps. `xlab -d :0 input --when-idle SECS` drives a real desktop: it waits until nobody has used it for SECS, stops with exit code 3 when someone does, and puts the pointer back. `xlab idle` prints the idle time.
+- `xlab shot --settle` waits until the screen stops changing, and `xlab shot WIN FILE.png` names the window without `-w`. `xlab up :N` asks for a display number.
+- `waitfor ci` takes `-w WORKFLOW`, `--run ID`, `--new` (only runs started after the call, such as after `gh workflow run`) and `--fail-fast`. Failed jobs show the log lines up to their last error, also while the run still goes on. `waitfor -q` prints nothing on success.
+- `subst -b DIR` copies each file into DIR before it changes it. A SEARCH block whose indentation differs from the file (spaces for tabs, or a common indent left out) is used when it matches one place only, and REPLACE gets the file's indentation.
+- `transcript sessions --since DATE` lists every session written since then. `transcript show --raw` prints whole messages, and `--no-subagents` leaves out subagent sessions.
+- `check` puts the project's `.venv` first on PATH, also from a git worktree whose main checkout has it.
+- `on HOST -d` also sets `XDG_RUNTIME_DIR` and `XAUTHORITY` when they are missing, and `-t` and `-d` can come before HOST.
+
+### Changed
+
+- `on HOST put` and `get` with one source and a destination that is not a folder copy it under the new name, as `cp` does. Before, they made a folder of that name. A trailing `/` still copies into a folder.
+
+### Fixed
+
+- `xlab input -w` counts coordinates from inside the window border, as `xlab win` and `xlab shot --crop` do. Clicks landed a border width off.
+- An `xlab up` display no longer resets when its last client disconnects, so the pointer and root window state stay between commands.
+- `transcript` shows dates for Cursor and Grok sessions, and `find --since` finds them.
+- `waitfor gone` warns when its pattern looks like a Claude Code task id, which is not a process.
+
+- `on HOST -d` skips displays served by Xvfb, Xephyr or Xvnc, so it finds the desktop while a test display runs.
+- `mdfmt` skips a `.md` file that is not UTF-8 text, such as an encrypted one. It stopped with an error before.
+- `on HOST -d` takes the D-Bus address that most desktop processes share and whose socket exists. A login helper
+  without a bus, a game container or a test session with its own bus no longer hides the desktop's notifications.
+
 ## [1.0.4] - 00:06 CET 06-12-2026
 
 ### Changed
@@ -51,6 +80,7 @@
 - `jshape`, `mdfmt` and `nbdump`: JSON structure, Markdown tables laid out like JetBrains IDEs, notebook cells and errors.
 - `postmortem`: after a freeze, crash or power-off, shows how the last boot ended, the last write on each disk, files whose data never reached the disk, the logs before the end, and the logins and agent sessions still open.
 
+[1.1.0]: https://github.com/MattFor/agent-tools/releases/tag/v1.1.0
 [1.0.4]: https://github.com/MattFor/agent-tools/releases/tag/v1.0.4
 [1.0.3]: https://github.com/MattFor/agent-tools/releases/tag/v1.0.3
 [1.0.2]: https://github.com/MattFor/agent-tools/releases/tag/v1.0.2
