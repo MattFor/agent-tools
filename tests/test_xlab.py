@@ -4,6 +4,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import time
 import tempfile
 import unittest
 
@@ -68,11 +69,59 @@ class DisplayFd(unittest.TestCase):
 		os.close(r)
 
 
+@unittest.skipUnless(shutil.which('Xvfb') and shutil.which('xdotool'), 'needs Xvfb and xdotool')
+class Idle(unittest.TestCase):
+	def test_idle_drag_scroll_and_user_takes_over(self):
+		r = xlab('up', '320x240')
+		self.assertEqual(r.returncode, 0, r.stderr)
+		disp = r.stdout.split('DISPLAY=')[1].split()[0]
+		self.addCleanup(xlab, 'down', disp)
+		env = {**os.environ, 'DISPLAY': disp}
+		r = xlab('-d', disp, 'input', 'drag', '10', '10', '90', '60', 'scroll', 'down', '2', 'move', '5', '5')
+		self.assertEqual(r.returncode, 0, r.stderr)
+		self.assertTrue(xlab('-d', disp, 'idle').stdout.strip().isdigit())
+		# Input during the wait belongs to someone else: the steps stop with 3 and the pointer goes back.
+		p = subprocess.Popen(
+			[
+				sys.executable,
+				BIN,
+				'-d',
+				disp,
+				'input',
+				'--when-idle',
+				'0.5',
+				'move',
+				'40',
+				'40',
+				'wait',
+				'2',
+				'move',
+				'50',
+				'50',
+			],
+			stderr=subprocess.PIPE,
+			text=True,
+		)
+		time.sleep(1.5)
+		subprocess.run(['xdotool', 'mousemove', '7', '9'], env=env, check=True)
+		_, err = p.communicate(timeout=10)
+		self.assertEqual(p.returncode, 3, err)
+		loc = subprocess.run(
+			['xdotool', 'getmouselocation', '--shell'], env=env, capture_output=True, text=True, check=False
+		)
+		self.assertIn('X=5\nY=5\n', loc.stdout)
+
+
 class Refusals(unittest.TestCase):
 	def test_no_input_on_real_display(self):
 		r = xlab('input', '-d', ':0', 'click', '1', '1')
 		self.assertEqual(r.returncode, 1)
 		self.assertIn('refusing', r.stderr)
+
+	def test_up_display_must_be_private(self):
+		r = xlab('up', '640x480', ':5')
+		self.assertEqual(r.returncode, 2)
+		self.assertIn(':90 or above', r.stderr)
 
 	def test_bad_step(self):
 		r = xlab('input', '-d', ':99', 'click', '1')
@@ -120,6 +169,11 @@ class EndToEnd(unittest.TestCase):
 			head = f.read(24)
 		self.assertEqual(head[:8], b'\x89PNG\r\n\x1a\n')
 		self.assertEqual(struct.unpack('>II', head[16:24]), (30, 20))
+		# The window as the first word, as agents write it; --settle returns once two frames match.
+		r = xlab('shot', '-d', disp, '--settle', 'root', png)
+		self.assertEqual(r.returncode, 0, r.stderr)
+		self.assertIn(' 640x480 ', r.stdout)
+		self.assertEqual(xlab('shot', '-d', disp, '-w', 'root', 'root', png).returncode, 2)
 
 		r = xlab('input', '-d', disp, '-w', wid, 'focus', 'key', quit_key)
 		self.assertEqual(r.returncode, 0, r.stderr)

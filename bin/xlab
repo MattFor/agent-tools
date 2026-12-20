@@ -1,23 +1,30 @@
 #!/usr/bin/env python3
 """xlab: drive X11 GUIs on a private display: start one, find windows, click and type, take screenshots.
 
-	eval "$(xlab up [WxH])"                     Xvfb on the first free :90+, xfwm4 (compositor off), pulse null sink
+	eval "$(xlab up [WxH] [:N])"                Xvfb on the first free :90+ (or :N), xfwm4 (compositor off), null sink
 	xlab win PATTERN [-t 20] [--class|--pid]    wait for a visible window, print "0x0a00017 1280x800+0+0 Title"
-	xlab input [-w WIN] STEPS...                click X Y | dclick X Y | rclick X Y | move X Y
-	                                            key COMBO | type TEXT | wait SECS | focus
-	xlab shot [-w WIN|root] [--crop WxH+X+Y] [--scale W] FILE.png    print "FILE WxH BYTESB"
+	xlab input [-w WIN] STEPS...                click X Y | dclick X Y | rclick X Y | move X Y | drag X1 Y1 X2 Y2
+	                                            scroll up|down|left|right N | key COMBO | type TEXT | wait SECS | focus
+	xlab idle                                   milliseconds since the last keyboard or mouse input on the display
+	xlab -d :0 input --when-idle SECS STEPS...  input on a real desktop: waits until its user has been idle SECS,
+	                                            stops (exit 3) when they touch it, puts the pointer back
+	xlab shot [-w WIN|root] [--crop WxH+X+Y] [--scale W] [--settle] FILE.png   print "FILE WxH BYTESB"
+	                                            (also `shot WIN FILE.png`); --settle waits until the screen
+	                                            stops changing (at most 5 s) instead of a fixed sleep
 	xlab down [:N]                              stop what up started on that display, unload its sink
 
 up prints `export DISPLAY=:N` and `export PULSE_SINK=xlab_N`: start apps with both so they draw there and play
 to the null sink. -d :N (or $DISPLAY) picks the display for every subcommand. PATTERN is xdotool's
 case-insensitive regex on the title (or class/pid); WIN is a window id or a PATTERN waited for like win.
 With -w, coordinates are relative to the window; focus activates it (needed before key/type).
-Displays below :90 are real ones: input on them is refused, win and shot read them only with an explicit -d.
-Exit codes: 0 ok, 1 error, 2 usage, 124 timeout, 127 missing tool.
+Displays below :90 are real ones: input needs an explicit -d and --when-idle, win and shot read them only with -d.
+Exit codes: 0 ok, 1 error, 2 usage, 3 the user took over, 124 timeout, 127 missing tool.
 """
 
 import argparse
 import contextlib
+import ctypes
+import ctypes.util
 import json
 import os
 import re
@@ -41,12 +48,18 @@ STEPS = {
 	'dclick': XY,
 	'rclick': XY,
 	'move': XY,
+	'drag': XY + XY,
+	'scroll': ('up|down|left|right', r'\d+'),
 	'key': ('.+',),
 	'type': ('.*',),
 	'wait': (r'\d*\.?\d+',),
 	'focus': (),
 }
-STEP_USAGE = 'click X Y | dclick X Y | rclick X Y | move X Y | key COMBO | type TEXT | wait SECS | focus'
+STEP_USAGE = (
+	'click X Y | dclick X Y | rclick X Y | move X Y | drag X1 Y1 X2 Y2 | scroll up|down|left|right N | '
+	'key COMBO | type TEXT | wait SECS | focus'
+)
+SCROLL = {'up': '4', 'down': '5', 'left': '6', 'right': '7'}
 BUTTONS = {'click': ['click', '1'], 'dclick': ['click', '--repeat', '2', '1'], 'rclick': ['click', '3'], 'move': []}
 
 
@@ -108,13 +121,19 @@ def read_line(fd, secs):
 	return buf.strip()
 
 
-def up(size):
+def up(size, want=None):
+	if want is None and re.fullmatch(r':\d+', size or ''):
+		size, want = '1280x800', size
 	if not re.fullmatch(r'\d+x\d+', size):
 		die(f'size must be WxH, got {size!r}', 2)
+	if want is not None and (not re.fullmatch(r':\d+', want) or int(want[1:]) < 90):
+		die(f'display must be :90 or above (below are real ones), got {want!r}', 2)
 	need('Xvfb', 'xdotool')
 	base, err = state_dir(), ''
-	for n in range(90, 200):
+	for n in [int(want[1:])] if want else range(90, 200):
 		if (old := load(n)) and alive(old.get('xvfb'), n):
+			if want:
+				die(f':{n} is in use; xlab down :{n} first, or leave out :N')
 			continue
 		if old:
 			stop(n)  # left by a run whose Xvfb died without `down`
@@ -124,7 +143,8 @@ def up(size):
 		r, w = os.pipe()
 		# -displayfd: Xvfb writes the display number once it accepts clients, or exits if :n is taken.
 		xvfb = subprocess.Popen(
-			['Xvfb', f':{n}', '-screen', '0', f'{size}x24', '-nolisten', 'tcp', '-displayfd', str(w)],
+			# -noreset: with no client left, Xvfb would reset and lose the pointer and root properties.
+			['Xvfb', f':{n}', '-screen', '0', f'{size}x24', '-nolisten', 'tcp', '-noreset', '-displayfd', str(w)],
 			pass_fds=(w,),
 			stdin=subprocess.DEVNULL,
 			stdout=log,
@@ -145,7 +165,7 @@ def up(size):
 			err = (f.read().strip().splitlines() or [err])[-1]
 		os.remove(tmp)
 	else:
-		die(f'Xvfb failed on every display :90-:199: {err}')
+		die(f'Xvfb failed on {want or "every display :90-:199"}: {err}')
 
 	disp, state = f':{n}', {'xvfb': xvfb.pid}
 	os.environ['DISPLAY'] = disp
@@ -235,6 +255,14 @@ def find(pattern, by='name', timeout=20.0):
 	return f'0x{wid:07x}', f'{v["Width"]}x{v["Height"]}{x:+d}{y:+d}', title
 
 
+def origin(wid):
+	"""Root position of the window's top-left inside its border."""
+	need('xwininfo')
+	out = run('xwininfo', '-id', str(wid)).stdout
+	v = dict(re.findall(r'Absolute upper-left ([XY]):\s+(-?\d+)', out))
+	return int(v['X']), int(v['Y'])
+
+
 def window(spec):
 	return spec if re.fullmatch(r'0x[0-9a-fA-F]+|\d+', spec) else find(spec)[0]
 
@@ -268,26 +296,116 @@ def focus(win):
 		run('xdotool', 'windowfocus', win)  # no WM, or it ignored the request: plain X focus
 
 
-def send(win, tokens):
+class _XSSInfo(ctypes.Structure):
+	_fields_ = [
+		('window', ctypes.c_ulong),
+		('state', ctypes.c_int),
+		('kind', ctypes.c_int),
+		('til_or_since', ctypes.c_ulong),
+		('idle', ctypes.c_ulong),
+		('event_mask', ctypes.c_ulong),
+	]
+
+
+def idle_ms():
+	"""Milliseconds since the display's last input (MIT-SCREEN-SAVER), as xprintidle prints it."""
+	libs = [ctypes.util.find_library(n) for n in ('X11', 'Xss')]
+	if not all(libs):
+		die('idle needs libX11 and libXss', 127)
+	x11, xss = (ctypes.CDLL(p) for p in libs)
+	x11.XOpenDisplay.restype, x11.XOpenDisplay.argtypes = ctypes.c_void_p, [ctypes.c_char_p]
+	x11.XDefaultRootWindow.restype, x11.XDefaultRootWindow.argtypes = ctypes.c_ulong, [ctypes.c_void_p]
+	x11.XCloseDisplay.argtypes, x11.XFree.argtypes = [ctypes.c_void_p], [ctypes.c_void_p]
+	xss.XScreenSaverAllocInfo.restype = ctypes.POINTER(_XSSInfo)
+	xss.XScreenSaverQueryInfo.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(_XSSInfo)]
+	dpy = x11.XOpenDisplay(None)
+	if not dpy:
+		die(f'cannot open display {os.environ.get("DISPLAY")}')
+	info = xss.XScreenSaverAllocInfo()
+	try:
+		if not xss.XScreenSaverQueryInfo(dpy, x11.XDefaultRootWindow(dpy), info):
+			die('the display has no MIT-SCREEN-SAVER extension')
+		return int(info.contents.idle)
+	finally:
+		x11.XFree(info)
+		x11.XCloseDisplay(dpy)
+
+
+def wait_idle(secs, limit=600.0):
+	end = time.monotonic() + limit
+	while (ms := idle_ms()) < secs * 1000:
+		if time.monotonic() + (secs * 1000 - ms) / 1000 > end:
+			die(f'the user was not idle for {secs:g}s within {limit:g}s', 124)
+		time.sleep(min(5.0, secs - ms / 1000 + 0.1))
+
+
+def send(win, tokens, when_idle=None):
 	steps = parse_steps(tokens, win)
 	need('xdotool')
+	pointer = None
+	if when_idle is not None:
+		wait_idle(when_idle)
+		loc = dict(kv.split('=', 1) for kv in run('xdotool', 'getmouselocation', '--shell').stdout.split())
+		pointer = (loc['X'], loc['Y'])
 	win = win and window(win)
-	for name, a in steps:
-		if name == 'wait':
-			time.sleep(float(a[0]))
-		elif name == 'focus':
-			focus(win)
-		elif name in ('key', 'type'):
-			run('xdotool', name, '--', a[0])
-		else:
-			run('xdotool', 'mousemove', *(['--window', win] if win else []), '--', *a, *BUTTONS[name])
+	# From inside the border, as `xlab win` and `shot --crop` count; xdotool --window counts from outside it.
+	ox, oy = origin(win) if win else (0, 0)
+
+	def at(x, y):
+		return ['--', str(int(x) + ox), str(int(y) + oy)]
+
+	last = time.monotonic()
+	try:
+		for name, a in steps:
+			# Our own input resets the idle clock too: input newer than our last step is the user's.
+			if pointer and idle_ms() < (time.monotonic() - last) * 1000 - 300:
+				print('xlab: the user is at the desktop; stopped', file=sys.stderr)
+				sys.exit(3)
+			if name == 'wait':
+				time.sleep(float(a[0]))
+			elif name == 'focus':
+				focus(win)
+			elif name in ('key', 'type'):
+				run('xdotool', name, '--', a[0])
+			elif name == 'scroll':
+				run('xdotool', 'click', '--repeat', a[1], '--delay', '30', SCROLL[a[0]])
+			elif name == 'drag':
+				x0, y0, x1, y1 = map(int, a)
+				run('xdotool', 'mousemove', *at(x0, y0), 'mousedown', '1')
+				for i in range(1, 11):  # in steps: toolkits drop a jump straight to the end
+					time.sleep(0.02)
+					run('xdotool', 'mousemove', *at(x0 + (x1 - x0) * i // 10, y0 + (y1 - y0) * i // 10))
+				run('xdotool', 'mouseup', '1')
+			else:
+				run('xdotool', 'mousemove', *at(*a), *BUTTONS[name])
+			if name not in ('wait', 'focus'):
+				last = time.monotonic()
+	finally:
+		if pointer:
+			run('xdotool', 'mousemove', '--', *pointer, check=False)
 
 
-def shot(win, crop, scale, path):
+def grab(wid):
+	return subprocess.run(['import', '-silent', '-window', wid, 'ppm:-'], capture_output=True, check=False).stdout
+
+
+def shot(win, crop, scale, path, settle=0.0):
 	need('import', 'magick')
 	if crop and not re.fullmatch(r'\d+x\d+\+\d+\+\d+', crop):
 		die(f'--crop wants WxH+X+Y, got {crop!r}', 2)
-	run('import', '-silent', '-window', 'root' if win in (None, 'root') else window(win), path)
+	wid = 'root' if win in (None, 'root') else window(win)
+	if settle:
+		# Two equal frames 0.3 s apart: the app has drawn. A blinking caret never settles: shoot at the limit.
+		end, prev = time.monotonic() + settle, grab(wid)
+		while time.monotonic() < end:
+			time.sleep(0.3)
+			cur = grab(wid)
+			if cur and cur == prev:
+				break
+			prev = cur
+		else:
+			print(f'xlab: screen still changing after {settle:g}s, shot taken anyway', file=sys.stderr)
+	run('import', '-silent', '-window', wid, path)
 	ops = (['-crop', crop, '+repage'] if crop else []) + (['-resize', str(scale)] if scale else [])
 	if ops:
 		run('magick', path, *ops, path)
@@ -303,6 +421,7 @@ def main():
 	sub = ap.add_subparsers(dest='cmd', required=True)
 	p = sub.add_parser('up', help='start a private display')
 	p.add_argument('size', nargs='?', default='1280x800', help='screen size WxH (default 1280x800)')
+	p.add_argument('want', nargs='?', metavar=':N', help='display to use, :90 or above (default the first free)')
 	p = sub.add_parser('down', parents=[common], help='stop what up started')
 	p.add_argument('target', nargs='?', metavar=':N', help='display (default -d or $DISPLAY)')
 	p = sub.add_parser('win', parents=[common], help='wait for a visible window')
@@ -313,31 +432,53 @@ def main():
 	g.add_argument('--pid', dest='by', action='store_const', const='pid', help='match _NET_WM_PID')
 	p = sub.add_parser('input', parents=[common], help='click, type, press keys')
 	p.add_argument('-w', '--window', help='window id or title PATTERN; coordinates become window-relative')
+	p.add_argument('--when-idle', type=float, metavar='SECS', help='real desktop: wait until its user is idle SECS')
 	p.add_argument('steps', nargs=argparse.REMAINDER)
+	sub.add_parser('idle', parents=[common], help='milliseconds since the last input')
 	p = sub.add_parser('shot', parents=[common], help='screenshot to a file')
 	p.add_argument('-w', '--window', help='window id, title PATTERN or root (default root)')
 	p.add_argument('--crop', metavar='WxH+X+Y')
 	p.add_argument('--scale', type=int, metavar='W', help='resize to width W')
-	p.add_argument('file')
+	p.add_argument(
+		'--settle',
+		action='store_const',
+		const=5.0,
+		default=0.0,
+		help='wait until the screen stops changing (at most 5 s)',
+	)
+	p.add_argument('file', nargs='+', metavar='[WIN] FILE', help='window (id, PATTERN or root) and the .png to write')
 	args = ap.parse_args()
 
 	if args.cmd == 'up':
-		return up(args.size)
+		return up(args.size, args.want)
+	if args.cmd == 'shot':
+		if len(args.file) > 2 or (len(args.file) == 2 and args.window):
+			ap.error('shot takes FILE, or WIN FILE without -w')
+		if len(args.file) == 2:
+			args.window, args.file = args.file
+		else:
+			args.file = args.file[0]
 	disp = (args.cmd == 'down' and args.target) or args.display or os.environ.get('DISPLAY')
 	n = display_num(disp)
 	if args.cmd == 'down':
 		stop(n)
 		return print(f'stopped :{n}')
-	if n < 90 and (args.cmd == 'input' or not args.display):
+	live = args.cmd == 'input' and args.when_idle is not None and args.display
+	if n < 90 and args.cmd != 'idle' and not live and (args.cmd == 'input' or not args.display):
 		what = 'send input to' if args.cmd == 'input' else 'read'
-		die(f'refusing to {what} :{n}, a real display (xlab up gives a private one; reading needs an explicit -d)')
+		die(
+			f'refusing to {what} :{n}, a real display (xlab up gives a private one; reading needs an explicit -d, '
+			'input -d and --when-idle SECS)'
+		)
 	os.environ['DISPLAY'] = disp
-	if args.cmd == 'win':
+	if args.cmd == 'idle':
+		print(idle_ms())
+	elif args.cmd == 'win':
 		print(*find(args.pattern, args.by, args.timeout))
 	elif args.cmd == 'input':
-		send(args.window, args.steps)
+		send(args.window, args.steps, args.when_idle)
 	else:
-		shot(args.window, args.crop, args.scale, args.file)
+		shot(args.window, args.crop, args.scale, args.file, args.settle)
 
 
 if __name__ == '__main__':
