@@ -16,8 +16,8 @@
 
 -t is the timeout in seconds, -i the pause between checks, -q drops the success line. Exit 0 when met (one line:
 what, after how long), 124 on timeout (one line: the last state seen), 1 when a ci run did not succeed, 2 on
-usage/setup errors. proc/gone never match waitfor itself or the shells that started it; a Claude Code task id
-is not a process (wait for its notification). ci needs gh; it defaults to -t 1800 -i 10.
+usage/setup errors. proc/gone never match waitfor itself or the shells that started it; gone warns when its
+pattern looks like a Claude Code task id, which is not a process. ci needs gh; it defaults to -t 1800 -i 10.
 """
 
 import argparse
@@ -109,6 +109,7 @@ def procs():
 
 def proc(pattern, gone):
 	rx = re.compile(pattern)
+	first = [True]
 
 	def check(_):
 		if gone and pattern.isdigit():
@@ -118,9 +119,14 @@ def proc(pattern, gone):
 			dead = state[:1] in ('', 'Z')
 			return dead, f'pid {pattern} ' + ('is gone' if dead else f'is running ({state})')
 		hits = [(p, c) for p, c in procs() if rx.search(c)]
+		# Only at the start: a process name of the same shape that ends later is a normal success.
+		if not hits and first[0] and gone and re.fullmatch(r'b[a-z0-9]{8}', pattern):
+			print(
+				f'waitfor: no process matches {pattern!r}; a Claude Code task id is not a process: wait for its notification',
+				file=sys.stderr,
+			)
+		first[0] = False
 		if not hits:
-			if gone and re.fullmatch(r'b[a-z0-9]{8}', pattern):
-				die(f'{pattern!r} looks like a Claude Code task id, which is not a process: wait for its notification')
 			return gone, f'no process matches {pattern!r}'
 		p, c = hits[0]
 		return not gone, f'{len(hits)} process(es) match {pattern!r}, e.g. {p}: {c[:150]}'

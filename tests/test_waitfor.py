@@ -92,12 +92,13 @@ class Waitfor(unittest.TestCase):
 	def test_proc_never_matches_itself_and_gone(self):
 		tag = f'waitfor-tag-{os.getpid()}'
 		self.assertEqual(self.run_waitfor('-t', '0.5', 'proc', tag).returncode, 124)
-		p = subprocess.Popen(['sh', '-c', 'sleep 0.8', tag])
+		# The trailing true keeps sh from exec'ing sleep, which would drop the tag; 3 s leaves room on a busy machine.
+		p = subprocess.Popen(['sh', '-c', 'sleep 3; true', tag])
 		try:
-			r = self.run_waitfor('-t', '5', 'proc', tag)
+			r = self.run_waitfor('-t', '10', 'proc', tag)
 			self.assertEqual(r.returncode, 0, r.stderr)
 			# Left unreaped on purpose: a zombie counts as gone.
-			r = self.run_waitfor('-t', '5', '-i', '0.1', 'gone', str(p.pid))
+			r = self.run_waitfor('-t', '10', '-i', '0.1', 'gone', str(p.pid))
 			self.assertEqual(r.returncode, 0, r.stderr)
 			self.assertIn('is gone', r.stdout)
 		finally:
@@ -109,20 +110,31 @@ class Waitfor(unittest.TestCase):
 		r = self.run_waitfor('-q', '-t', '2', '--', 'true')
 		self.assertEqual((r.returncode, r.stdout), (0, ''))
 		r = self.run_waitfor('-t', '1', 'gone', 'bndyrsvie')
-		self.assertEqual(r.returncode, 2)
+		self.assertEqual(r.returncode, 0)
 		self.assertIn('task id', r.stderr)
+		# A process name of the same shape that ends during the wait is a plain success.
+		p = subprocess.Popen(['sh', '-c', 'sleep 3; true', 'bqzwtest1'])
+		try:
+			r = self.run_waitfor('-t', '10', '-i', '0.1', 'gone', 'bqzwtest1')
+			self.assertEqual((r.returncode, r.stderr), (0, ''))
+		finally:
+			p.kill()
+			p.wait()
 
 	def test_ci_run_new_and_failed_job_log(self):
 		# A fake gh: run 7 failed; its job log ends in cleanup lines after the error.
 		bin_dir = os.path.join(self.d, 'bin')
 		os.makedirs(bin_dir)
 		run = '{"databaseId":7,"status":"completed","conclusion":"failure","url":"u7","workflowName":"CI","createdAt":"2020-01-01T00:00:00Z"}'
+		run8 = run.replace('7', '8').replace('"completed","conclusion":"failure"', '"in_progress","conclusion":""')
 		log = '2026-12-19T10:00:00Z compile\\n2026-12-19T10:00:01Z ##[error]boom\\nPost job cleanup.\\nnoise'
 		write(
 			os.path.join(bin_dir, 'gh'),
 			'#!/bin/sh\n'
 			'case "$*" in\n'
 			'  "run view 7 --json jobs"*) echo \'{"jobs":[{"databaseId":70,"name":"lint","conclusion":"failure"}]}\' ;;\n'
+			'  "run view 8 --json jobs"*) echo \'{"jobs":[{"databaseId":70,"name":"lint","conclusion":"failure"}]}\' ;;\n'
+			f"  \"run view 8\"*) echo '{run8}' ;;\n"
 			f"  \"run view 7\"*) echo '{run}' ;;\n"
 			f"  \"run list\"*) echo '[{run}]' ;;\n"
 			f'  *"jobs/70/logs"*) printf "{log}" ;;\n'
@@ -140,6 +152,11 @@ class Waitfor(unittest.TestCase):
 		self.assertIn('failure u7 CI', r.stdout)
 		self.assertIn('##[error]boom', r.stdout)
 		self.assertNotIn('noise', r.stdout)
+		# A failed job ends the wait while its run still goes on.
+		r = wf('-t', '5', 'ci', '-R', 'o/r', '--run', '8', '--fail-fast')
+		self.assertEqual(r.returncode, 1, r.stderr)
+		self.assertIn('in_progress u8 CI', r.stdout)
+		self.assertIn('##[error]boom', r.stdout)
 		# The only run is older than waitfor itself.
 		r = wf('-t', '1', '-i', '0.2', 'ci', '-R', 'o/r', '--new', 'abc123')
 		self.assertEqual(r.returncode, 124)
