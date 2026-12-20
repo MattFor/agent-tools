@@ -136,6 +136,9 @@ class Droid(unittest.TestCase):
 		self.assertIn('SER1, SER2', r.stderr)
 		self.assertEqual(self.droid('stop', 'com.x', '-s', 'SER2', rules=[two]).returncode, 0)
 		self.assertEqual(self.calls()[-2][:2], ['-s', 'SER2'])
+		# As with adb, -s may come before the command.
+		self.assertEqual(self.droid('-s', 'SER2', 'stop', 'com.x', rules=[two]).returncode, 0)
+		self.assertEqual(self.calls()[-2][:2], ['-s', 'SER2'])
 		self.assertEqual(self.droid('stop', 'com.x', '-s', 'SER3', rules=[two]).returncode, 1)
 		# USB and wireless entries of one phone: the USB one is used.
 		twin = 'List of devices attached\nadb-SER1-aB3d._adb-tls-connect._tcp\tdevice\nSER1\tdevice\n'
@@ -296,6 +299,12 @@ class Droid(unittest.TestCase):
 		self.assertEqual((r.returncode, r.stdout), (0, f'{png} 2x3 {len(PNG)}B\n'), r.stderr)
 		with open(png, 'rb') as f:
 			self.assertEqual(f.read(), PNG)
+		if shutil.which('magick'):
+			real = subprocess.run(['magick', '-size', '2x3', 'xc:red', 'png:-'], capture_output=True, check=True).stdout
+			env = self.relay_env([{'args': ['screencap'], 'hex': real.hex()}, far])
+			r = self.droid('shot', png, '--scale', '200%', **env)
+			self.assertEqual((r.returncode, r.stdout.split()[1:2]), (0, ['4x6']), r.stderr)
+			env = self.relay_env(remote)
 		out = os.path.join(self.d, 'apks')
 		r = self.droid('apk', 'com.x', out, **env)
 		self.assertEqual(r.returncode, 0, r.stderr)

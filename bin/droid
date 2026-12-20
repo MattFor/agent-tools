@@ -3,7 +3,7 @@
 
 	droid devices                             serial, state, model, Android release, ABIs, route (local or relay)
 	droid sh CMD...                           run CMD in the device shell (one shell string); stdin and exit code pass through
-	droid shot FILE.png [--wait SECS]         screenshot, print "FILE WxH BYTESB"
+	droid shot FILE.png [--wait SECS] [--scale W|P%]    screenshot (scaled to width W or P percent), print "FILE WxH BYTESB"
 	droid ui [REGEX]                          what is on screen with a text, as "X Y  TEXT" (X Y: the centre to tap)
 	droid tap X Y | tap --text REGEX          tap a point, or the one element whose text matches REGEX (case ignored)
 	droid swipe X1 Y1 X2 Y2 [MS]              swipe in MS milliseconds (the same point twice: a long press)
@@ -22,7 +22,7 @@
 	droid kill-server                         stop the adb server
 
 A device command takes -s SERIAL (or $ANDROID_SERIAL; not needed with one device) and --user N (default 0: with a
-second user, such as a work profile or a secure folder, a call without a user is ambiguous).
+second user, such as a work profile or a secure folder, a call without a user is ambiguous), before or after it.
 Settings come from the environment or ~/.config/droid/config (KEY=value lines):
 	ADB=PATH            the adb to run (default: adb on PATH, then $ANDROID_HOME or $ANDROID_SDK_ROOT platform-tools)
 	DROID_RELAY=PREFIX  a command prefix that runs its last argument on another machine (ssh host). When this machine
@@ -149,6 +149,21 @@ def png_summary(name, data):
 		die('the device gave no picture (a locked or protected screen?)')
 	w, h = struct.unpack('>II', data[16:24])
 	return f'{name} {w}x{h} {len(data)}B'
+
+
+def save_shot(path, data, scale):
+	png_summary(path, data)
+	with open(path, 'wb') as f:
+		f.write(data)
+	if scale:
+		if not shutil.which('magick'):
+			die('--scale needs ImageMagick (magick)', 127)
+		r = subprocess.run(['magick', path, '-resize', scale, path], capture_output=True, text=True, check=False)
+		if r.returncode:
+			die(f'magick could not scale {path}: {r.stderr.strip()}')
+		with open(path, 'rb') as f:
+			data = f.read()
+	print(png_summary(path, data))
 
 
 def ui_nodes(xml):
@@ -344,13 +359,11 @@ def device_command(a, dev):
 	elif a.cmd == 'shot':
 		time.sleep(a.wait)
 		data = adb(*dev, 'exec-out', 'screencap', '-p', text=False).stdout
-		summary = png_summary(a.file, data)
 		if a.file == '-':
+			png_summary(a.file, data)
 			sys.stdout.buffer.write(data)
 		else:
-			with open(a.file, 'wb') as f:
-				f.write(data)
-			print(summary)
+			save_shot(a.file, data, a.scale)
 	elif a.cmd in ('ui', 'tap') and (a.cmd == 'ui' or a.text):
 		tmp = '/data/local/tmp/droid-ui.xml'
 		nodes = ui_nodes(sh(f'uiautomator dump {tmp} >/dev/null 2>&1; cat {tmp}; rm -f {tmp}'))
@@ -465,10 +478,7 @@ def via_relay(a, prefix, argv):
 	if a.cmd == 'shot' and a.file != '-':
 		r = relay(prefix, ['shot', '-', '--wait', str(a.wait), *common], stdout=subprocess.PIPE)
 		if r.returncode == 0:
-			summary = png_summary(a.file, r.stdout)
-			with open(a.file, 'wb') as f:
-				f.write(r.stdout)
-			print(summary)
+			save_shot(a.file, r.stdout, a.scale)
 	elif a.cmd == 'apk' and a.dir != '-':
 		r = relay(prefix, ['apk', a.pkg, '-', *common], stdout=subprocess.PIPE)
 		if r.returncode == 0:
@@ -493,17 +503,21 @@ def main():
 		description=__doc__.split('\n')[0], formatter_class=argparse.RawDescriptionHelpFormatter
 	)
 	ap.epilog = __doc__.split('\n', 2)[2]
+	# Before or after the command, as with adb; the command's own copies must not reset a value given before it.
+	ap.add_argument('-s', '--serial')
+	ap.add_argument('--user', type=int, default=0)
 	keep = argparse.ArgumentParser(add_help=False)
 	keep.add_argument('--keep-server', action='store_true')
 	dev = argparse.ArgumentParser(add_help=False, parents=[keep])
-	dev.add_argument('-s', '--serial')
-	dev.add_argument('--user', type=int, default=0)
+	dev.add_argument('-s', '--serial', default=argparse.SUPPRESS)
+	dev.add_argument('--user', type=int, default=argparse.SUPPRESS)
 	sp = ap.add_subparsers(dest='cmd', required=True)
 	sp.add_parser('devices', parents=[keep])
 	sp.add_parser('sh', parents=[dev]).add_argument('command', nargs=argparse.REMAINDER)
 	p = sp.add_parser('shot', parents=[dev])
 	p.add_argument('file')
 	p.add_argument('--wait', type=float, default=0)
+	p.add_argument('--scale', metavar='W|P%', help='resize to width W or P percent')
 	sp.add_parser('ui', parents=[dev]).add_argument('regex', nargs='?')
 	p = sp.add_parser('tap', parents=[dev])
 	p.add_argument('xy', nargs='*', type=int)
