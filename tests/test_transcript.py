@@ -166,9 +166,31 @@ class Transcript(unittest.TestCase):
 			],
 		)
 
+		# Cursor and Grok logs carry no times but a tag in each typed message.
+		cid = 'cccccccc-1111-2222-3333-444444444444'
+		jsonl(
+			f'{d}/home/.grok/agent-host/projects/home-game/agent-transcripts/{cid}/{cid}.jsonl',
+			[
+				{
+					'role': 'user',
+					'message': {
+						'content': [
+							{
+								'type': 'text',
+								'text': '<timestamp>Thursday, Dec 17, 2026, 5:20 AM (UTC+1)</timestamp>\n'
+								'<user_query>\nport the tower game\n</user_query>',
+							}
+						]
+					},
+				},
+				{'role': 'assistant', 'message': {'content': [{'type': 'text', 'text': 'Reading the notes.'}]}},
+			],
+		)
+
 	def run_t(self, *args):
 		env = {
 			**os.environ,
+			'HOME': f'{self.d}/home',
 			'CLAUDE_CONFIG_DIR': f'{self.d}/claude',
 			'CODEX_HOME': f'{self.d}/codex',
 			'COPILOT_HOME': f'{self.d}/copilot',
@@ -212,6 +234,21 @@ class Transcript(unittest.TestCase):
 		self.assertIn('Speed test done.', shown, 'a turn still running shows from the journal')
 		self.assertNotIn('old copy', shown, 'journal records the snapshot holds are not repeated')
 		self.assertIn('--- command\nping -c 5 8.8.8.8', self.run_t('tools', VIBE_SID[:8], '--full').stdout)
+
+	def test_sessions_since_and_raw_show(self):
+		self.assertIn('deploy the site', self.run_t('sessions', '--since', '2026-11-20').stdout)
+		self.assertEqual(self.run_t('sessions', '--since', '2999-01-01').stdout, '')
+		raw = self.run_t('show', 'cccccccc', '--raw').stdout
+		self.assertIn('04:20:00 user\nport the tower game\n', raw)
+
+	def test_cursor_times_from_the_tag(self):
+		self.assertIn(
+			'2026-12-17 04:20  cursor  cccccccc  /home/game  port the tower game',
+			self.run_t('sessions', '-a', 'cursor').stdout,
+		)
+		self.assertIn('Reading the notes.', self.run_t('find', 'notes', '-a', 'cursor', '--since', '2026-12-17').stdout)
+		self.assertEqual(self.run_t('find', 'notes', '-a', 'cursor', '--since', '2026-12-18').stdout, '')
+		self.assertIn('04:20:00 assistant Reading the notes.', self.run_t('show', 'cccccccc').stdout)
 
 	def test_show_and_tools_by_prefix(self):
 		out = self.run_t('show', SID[:8]).stdout

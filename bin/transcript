@@ -2,10 +2,12 @@
 """transcript: search and read past Claude Code, Codex, Copilot, Antigravity, Cursor and Vibe CLI sessions.
 
 	transcript sessions [-a AGENT] [-p PROJ] [-n 20]          newest first: date, agent, id, folder, first prompt
+	transcript sessions --since DATE                          every session written since DATE (YYYY-MM-DD[ HH:MM])
 	transcript sessions --at TIME [--within 60]               sessions last written in the minutes before TIME
 	transcript find TERM... [-r] [--role R] [--since DATE] [-a AGENT] [-p PROJ] [-n 30]
 	                                                           messages containing every TERM (-r: TERMs are regexes)
 	transcript show ID [--role R] [--grep RE] [-w 400]         one session as a readable log
+	transcript show ID --raw [--no-subagents]                 whole messages with their line breaks; without subagents
 	transcript tools ID [--name NAME] [--grep RE] [--full]     its tool calls with their inputs
 
 ID is a session id or a unique prefix of one. Roles: user, assistant, tool (a call), result (its output). Times are
@@ -23,7 +25,7 @@ import re
 import shutil
 import subprocess
 import sys
-from datetime import datetime, UTC
+from datetime import datetime, timedelta, timezone, UTC
 
 HOME = os.path.expanduser('~')
 CLAUDE = os.environ.get('CLAUDE_CONFIG_DIR') or f'{HOME}/.claude'
@@ -210,6 +212,22 @@ def agy_ev(d):
 		yield {'t': t, 'role': 'result', 'text': str(d['content'])}
 
 
+def cursor_time(txt):
+	"""ISO time of a Cursor/Grok '<timestamp>Thursday, Dec 17, 2026, 5:20 AM (UTC+1)</timestamp>' tag, else ''."""
+	m = re.search(
+		r'<timestamp>\s*\w+, (\w{3} \d{1,2}, \d{4}, \d{1,2}:\d\d [AP]M)\s*\(UTC([+-]\d{1,2})?(?::?(\d\d))?\)', txt
+	)
+	if not m:
+		return ''
+	try:
+		d = datetime.strptime(m.group(1), '%b %d, %Y, %I:%M %p')
+	except ValueError:
+		return ''
+	sign = -1 if (m.group(2) or '').startswith('-') else 1
+	off = sign * timedelta(hours=abs(int(m.group(2) or 0)), minutes=int(m.group(3) or 0))
+	return d.replace(tzinfo=timezone(off)).isoformat()
+
+
 def cursor_ev(d):
 	role = d.get('role')
 	content = (d.get('message') or {}).get('content') or []
@@ -218,10 +236,12 @@ def cursor_ev(d):
 	if role == 'user':
 		for c in content:
 			if isinstance(c, dict) and c.get('type') == 'text':
+				# The only time these logs carry; events() hands it on to the lines after it.
+				t = cursor_time(c.get('text', ''))
 				txt = re.sub(r'<timestamp>.*?</timestamp>\s*', '', c.get('text', ''), flags=re.DOTALL)
 				txt = re.sub(r'</?user_query>\s*', '', txt).strip()
 				if txt:
-					yield {'t': '', 'role': 'user', 'text': txt}
+					yield {'t': t, 'role': 'user', 'text': txt}
 			elif isinstance(c, dict) and c.get('type') == 'tool_result':
 				yield {'t': '', 'role': 'result', 'text': text_of(c.get('content'))}
 	elif role == 'assistant':
@@ -408,7 +428,11 @@ def cmd_find(a):
 			continue
 		info = None
 		for e in events(agent, path):
-			if e['role'] == 'cwd' or (a.role and e['role'] != a.role) or (a.since and local(e['t']) < a.since):
+			if (
+				e['role'] == 'cwd'
+				or (a.role and e['role'] != a.role)
+				or (a.since and e['t'] and local(e['t']) < a.since)
+			):
 				continue
 			s = body(e)
 			if not all(p.search(s) for p in pats) or (sid, e['role'], s) in seen:
@@ -438,6 +462,8 @@ def cmd_sessions(a):
 			continue
 		seen.add(sid)
 		mtime = os.path.getmtime(path)
+		if a.since and mtime < a.since_ts:
+			continue
 		if until is not None and mtime > until:
 			# Written since (resumed): its last event before TIME counts.
 			mtime = max((x for e in events(agent, path) if (x := epoch(e['t'])) <= until), default=0)
@@ -446,6 +472,8 @@ def cmd_sessions(a):
 		start, cwd, first = session_info(agent, path)
 		if a.proj and a.proj.lower() not in cwd.lower():
 			continue
+		# A log without times (an old Cursor one) shows when it was last written.
+		start = start or datetime.fromtimestamp(os.path.getmtime(path)).isoformat()
 		last = f'  last {datetime.fromtimestamp(mtime):%H:%M:%S}' if until is not None else ''
 		print(visible(f'{local(start)[:16]}{last}  {agent:7} {sid[:8]}  {cwd}  {one_line(first, 100)}'))
 		shown += 1
@@ -456,6 +484,8 @@ def cmd_sessions(a):
 def cmd_show(a):
 	rx = re.compile(a.grep, re.IGNORECASE) if a.grep else None
 	for agent, _sid, path in resolve(a.id):
+		if '/subagents/' in path and a.no_subagents:
+			continue
 		if '/subagents/' in path:
 			print(visible(f'--- subagent {os.path.basename(path)}'))
 		prev = None
@@ -467,7 +497,10 @@ def cmd_show(a):
 			if (rx and not rx.search(s)) or (e['role'], s) == prev:
 				continue
 			prev = (e['role'], s)
-			print(visible(f'{local(e["t"])[11:19]} {e["role"]:9} {one_line(s, a.width)}'))
+			if a.raw:
+				print(visible(f'{local(e["t"])[11:19]} {e["role"]}\n') + '\n'.join(map(visible, s.split('\n'))) + '\n')
+			else:
+				print(visible(f'{local(e["t"])[11:19]} {e["role"]:9} {one_line(s, a.width)}'))
 
 
 def cmd_tools(a):
@@ -502,7 +535,8 @@ def main():
 	p = sp.add_parser('sessions')
 	p.add_argument('-a', '--agent', choices=agents)
 	p.add_argument('-p', '--proj')
-	p.add_argument('-n', type=int, default=20)
+	p.add_argument('-n', type=int)
+	p.add_argument('--since', help='YYYY-MM-DD[ HH:MM]: sessions written since then (all of them unless -n)')
 	p.add_argument('--at', help="'YYYY-MM-DD HH:MM[:SS]': only sessions last written in the --within minutes before it")
 	p.add_argument('--within', type=int, default=60, metavar='MIN')
 	p = sp.add_parser('find')
@@ -520,12 +554,16 @@ def main():
 	p.add_argument('--role', choices=['user', 'assistant', 'tool', 'result'])
 	p.add_argument('--grep')
 	p.add_argument('-w', '--width', type=int, default=400)
+	p.add_argument('--raw', action='store_true', help='whole messages with their line breaks')
+	p.add_argument('--no-subagents', action='store_true')
 	p = sp.add_parser('tools')
 	p.add_argument('id')
 	p.add_argument('--name')
 	p.add_argument('--grep')
 	p.add_argument('--full', action='store_true')
 	a = ap.parse_args()
+	if a.cmd == 'sessions' and a.n is None:
+		a.n = 10**9 if a.since else 20
 	if getattr(a, 'since', None):
 		import datetime
 
