@@ -105,6 +105,46 @@ class Waitfor(unittest.TestCase):
 			p.wait()
 		self.assertEqual(self.run_waitfor('-t', '5', 'gone', tag).returncode, 0)
 
+	def test_quiet_and_task_id_is_not_a_process(self):
+		r = self.run_waitfor('-q', '-t', '2', '--', 'true')
+		self.assertEqual((r.returncode, r.stdout), (0, ''))
+		r = self.run_waitfor('-t', '1', 'gone', 'bndyrsvie')
+		self.assertEqual(r.returncode, 2)
+		self.assertIn('task id', r.stderr)
+
+	def test_ci_run_new_and_failed_job_log(self):
+		# A fake gh: run 7 failed; its job log ends in cleanup lines after the error.
+		bin_dir = os.path.join(self.d, 'bin')
+		os.makedirs(bin_dir)
+		run = '{"databaseId":7,"status":"completed","conclusion":"failure","url":"u7","workflowName":"CI","createdAt":"2020-01-01T00:00:00Z"}'
+		log = '2026-12-19T10:00:00Z compile\\n2026-12-19T10:00:01Z ##[error]boom\\nPost job cleanup.\\nnoise'
+		write(
+			os.path.join(bin_dir, 'gh'),
+			'#!/bin/sh\n'
+			'case "$*" in\n'
+			'  "run view 7 --json jobs"*) echo \'{"jobs":[{"databaseId":70,"name":"lint","conclusion":"failure"}]}\' ;;\n'
+			f"  \"run view 7\"*) echo '{run}' ;;\n"
+			f"  \"run list\"*) echo '[{run}]' ;;\n"
+			f'  *"jobs/70/logs"*) printf "{log}" ;;\n'
+			'  *) exit 1 ;;\n'
+			'esac\n',
+		)
+		os.chmod(os.path.join(bin_dir, 'gh'), 0o755)
+		env = {**os.environ, 'PATH': f'{bin_dir}:{os.environ["PATH"]}'}
+
+		def wf(*args):
+			return subprocess.run([sys.executable, BIN, *args], check=False, capture_output=True, text=True, env=env)
+
+		r = wf('-t', '5', 'ci', '-R', 'o/r', '--run', '7')
+		self.assertEqual(r.returncode, 1, r.stderr)
+		self.assertIn('failure u7 CI', r.stdout)
+		self.assertIn('##[error]boom', r.stdout)
+		self.assertNotIn('noise', r.stdout)
+		# The only run is older than waitfor itself.
+		r = wf('-t', '1', '-i', '0.2', 'ci', '-R', 'o/r', '--new', 'abc123')
+		self.assertEqual(r.returncode, 124)
+		self.assertIn('no new runs', r.stderr)
+
 
 if __name__ == '__main__':
 	unittest.main()

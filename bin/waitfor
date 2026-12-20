@@ -9,11 +9,15 @@
 	waitfor ... file PATH                          until it exists and is non-empty
 	waitfor ... ci [-R OWNER/REPO] [SHA]           GitHub Actions runs for SHA (default HEAD, or the newest commit of -R): wait for all to finish,
 	                                               print "CONCLUSION URL WORKFLOW" per run, failed logs' tails
+	        ci ... [-w WORKFLOW] [--new]           only that workflow (name or file); only runs started after waitfor did
+	                                               (after `gh workflow run`, a tag push or a re-run, so older runs never count)
+	        ci ... --run ID                        that one run;  --fail-fast: stop at the first failed job
 	waitfor ... -- CMD...                          until CMD exits 0; one argument is a shell string: -- 'ls DIR | grep -q .'
 
--t is the timeout in seconds, -i the pause between checks. Exit 0 when met (one line: what, after how long),
-124 on timeout (one line: the last state seen), 1 when a ci run did not succeed, 2 on usage/setup errors.
-proc/gone never match waitfor itself or the shells that started it. ci needs gh; it defaults to -t 1800 -i 10.
+-t is the timeout in seconds, -i the pause between checks, -q drops the success line. Exit 0 when met (one line:
+what, after how long), 124 on timeout (one line: the last state seen), 1 when a ci run did not succeed, 2 on
+usage/setup errors. proc/gone never match waitfor itself or the shells that started it; a Claude Code task id
+is not a process (wait for its notification). ci needs gh; it defaults to -t 1800 -i 10.
 """
 
 import argparse
@@ -27,11 +31,15 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime
 
 
 def die(msg):
 	print(f'waitfor: {msg}', file=sys.stderr)
 	sys.exit(2)
+
+
+OPTS = {'quiet': False}
 
 
 def poll(check, timeout, interval):
@@ -41,7 +49,8 @@ def poll(check, timeout, interval):
 		ok, msg = check(max(timeout - (time.monotonic() - start), 0.1))
 		took = time.monotonic() - start
 		if ok:
-			print(f'{msg} after {took:.1f}s')
+			if not OPTS['quiet']:
+				print(f'{msg} after {took:.1f}s')
 			return
 		if took >= timeout:
 			print(f'waitfor: timed out after {timeout:g}s: {msg}', file=sys.stderr)
@@ -110,6 +119,8 @@ def proc(pattern, gone):
 			return dead, f'pid {pattern} ' + ('is gone' if dead else f'is running ({state})')
 		hits = [(p, c) for p, c in procs() if rx.search(c)]
 		if not hits:
+			if gone and re.fullmatch(r'b[a-z0-9]{8}', pattern):
+				die(f'{pattern!r} looks like a Claude Code task id, which is not a process: wait for its notification')
 			return gone, f'no process matches {pattern!r}'
 		p, c = hits[0]
 		return not gone, f'{len(hits)} process(es) match {pattern!r}, e.g. {p}: {c[:150]}'
@@ -181,9 +192,43 @@ def gh(args, repo):
 	return r.returncode, r.stdout, r.stderr.strip()
 
 
+ANSI = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
+
+
+def job_logs(run, repo):
+	"""Tails of a run's failed jobs; the jobs API also answers while the run is still going."""
+	code, out, _ = gh(['run', 'view', str(run['databaseId']), '--json', 'jobs'], repo)
+	jobs = [j for j in (json.loads(out).get('jobs', []) if code == 0 else []) if j.get('conclusion') == 'failure']
+	if not jobs:
+		return False
+	if not repo:
+		code, out, _ = gh(['repo', 'view', '--json', 'nameWithOwner', '--jq', '.nameWithOwner'], None)
+		repo = out.strip()
+	for j in jobs:
+		path = f'repos/{repo}/actions/jobs/{j["databaseId"]}/logs'
+		# Logs carry colour codes, which gh refuses to print without the flag; they are stripped below.
+		code, out, err = gh(['api', '--allow-escape-sequences', path], None)
+		if code and 'unknown flag' in err:
+			code, out, err = gh(['api', path], None)
+		text = (out if code == 0 else err).rstrip()
+		lines = [re.sub(r'^\S+Z ', '', ANSI.sub('', s)).replace('\r', '') for s in text.split('\n')]
+		# The 40 lines up to the last error; a job's log goes on with checkout and cleanup steps after it.
+		errs = [i for i, s in enumerate(lines) if '##[error]' in s]
+		end = (
+			errs[-1] + 1
+			if errs
+			else next((i for i, s in enumerate(lines) if s.startswith('Post job cleanup')), len(lines))
+		)
+		print(f'--- {run["workflowName"]} / {j["name"]} (failure), 40 lines up to its last error:')
+		print('\n'.join(lines[max(0, end - 40) : end]))
+	return True
+
+
 def ci(a):
 	sha = a.sha or 'HEAD'
-	if a.repo and not a.sha:
+	if a.run:
+		sha = None
+	elif a.repo and not a.sha:
 		# Another repo than the one we stand in: its newest commit on the default branch.
 		code, out, err = gh(['api', f'repos/{a.repo}/commits/HEAD', '--jq', '.sha'], None)
 		if code:
@@ -195,35 +240,62 @@ def ci(a):
 			sha = r.stdout.strip()
 		elif not a.sha:
 			die(f'git rev-parse HEAD: {r.stderr.strip()}')
-	runs, first = [], True
-	fields = 'databaseId,status,conclusion,url,workflowName'
+	runs, first, failed = [], True, None
+	fields = 'databaseId,status,conclusion,url,workflowName,createdAt'
+	# Runs created a little before waitfor started still count: `gh workflow run` returns before the run exists.
+	since = time.time() - 30
+	what = f'run {a.run}' if a.run else f'{sha[:12]}' + (f' ({a.workflow})' if a.workflow else '')
 
 	def check(_):
-		nonlocal runs, first
-		code, out, err = gh(['run', 'list', '--commit', sha, '--json', fields], a.repo)
+		nonlocal runs, first, failed
+		if a.run:
+			code, out, err = gh(['run', 'view', a.run, '--json', fields], a.repo)
+			out = f'[{out}]' if code == 0 else out
+		else:
+			code, out, err = gh(
+				['run', 'list', '--commit', sha, '--json', fields, *(['-w', a.workflow] if a.workflow else [])], a.repo
+			)
 		# A first failure is a setup problem (no repo, not logged in); later ones are retried.
 		if code and first:
-			die(f'gh run list: {err}')
+			die(f'gh run {"view" if a.run else "list"}: {err}')
 		first = False
 		if code:
 			return False, f'gh run list: {err}'
 		runs = json.loads(out)
+		if a.new:
+			runs = [x for x in runs if epoch(x.get('createdAt')) >= since]
 		if not runs:
-			return False, f'no runs for {sha[:12]} yet (pushed?)'
-		todo = [f'{x["workflowName"]} {x["status"]}' for x in runs if x['status'] != 'completed']
+			return False, f'no {"new " if a.new else ""}runs for {what} yet (pushed?)'
+		todo = [x for x in runs if x['status'] != 'completed']
+		if a.fail_fast:
+			failed = next((x for x in todo if job_logs(x, a.repo)), None)
+			if failed:
+				return True, f'{failed["workflowName"]} has a failed job'
 		if todo:
-			return False, f'{len(todo)} of {len(runs)} runs for {sha[:12]} not done: {", ".join(todo)}'
-		return True, f'{len(runs)} run(s) for {sha[:12]} completed'
+			names = ', '.join(f'{x["workflowName"]} {x["status"]}' for x in todo)
+			return False, f'{len(todo)} of {len(runs)} runs for {what} not done: {names}'
+		return True, f'{len(runs)} run(s) for {what} completed'
 
 	poll(check, getattr(a, 't', 1800), getattr(a, 'i', 10))
+	if failed:
+		print(f'in_progress {failed["url"]} {failed["workflowName"]}')
+		sys.exit(1)
 	bad = [x for x in runs if x['conclusion'] not in ('success', 'skipped', 'neutral')]
 	for x in runs:
 		print(f'{x["conclusion"]} {x["url"]} {x["workflowName"]}')
 	for x in bad:
-		_, out, err = gh(['run', 'view', str(x['databaseId']), '--log-failed'], a.repo)
-		print(f'--- {x["workflowName"]} ({x["conclusion"]}), last 40 lines of failed steps:')
-		print('\n'.join((out.rstrip() or err).split('\n')[-40:]))
+		if not job_logs(x, a.repo):
+			_, out, err = gh(['run', 'view', str(x['databaseId']), '--log-failed'], a.repo)
+			print(f'--- {x["workflowName"]} ({x["conclusion"]}), last 40 lines of failed steps:')
+			print('\n'.join((out.rstrip() or err).split('\n')[-40:]))
 	sys.exit(1 if bad else 0)
+
+
+def epoch(t):
+	try:
+		return datetime.fromisoformat(t or '').timestamp()
+	except ValueError:
+		return 0.0
 
 
 def main():
@@ -234,6 +306,7 @@ def main():
 	common = argparse.ArgumentParser(add_help=False)
 	common.add_argument('-t', '--timeout', dest='t', type=float, default=argparse.SUPPRESS, help='seconds (60)')
 	common.add_argument('-i', '--interval', dest='i', type=float, default=argparse.SUPPRESS, help='seconds (0.5)')
+	common.add_argument('-q', '--quiet', action='store_true', default=argparse.SUPPRESS, help='no success line')
 	ap = argparse.ArgumentParser(
 		description=__doc__.split('\n')[0], formatter_class=argparse.RawDescriptionHelpFormatter, parents=[common]
 	)
@@ -251,8 +324,13 @@ def main():
 	sp.add_parser('file', parents=[common]).add_argument('path')
 	p = sp.add_parser('ci', parents=[common])
 	p.add_argument('-R', '--repo', metavar='OWNER/REPO')
+	p.add_argument('-w', '--workflow', metavar='WORKFLOW', help='name or file of one workflow')
+	p.add_argument('--run', metavar='ID', help='wait for this run only')
+	p.add_argument('--new', action='store_true', help='only runs started after waitfor did')
+	p.add_argument('--fail-fast', action='store_true', help='stop at the first failed job')
 	p.add_argument('sha', nargs='?')
 	a = ap.parse_args(argv)
+	OPTS['quiet'] = getattr(a, 'quiet', False)
 	if cmd is not None and (a.kind or not cmd):
 		ap.error('give either a check or -- CMD...')
 	if a.kind == 'ci':
