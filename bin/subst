@@ -15,12 +15,16 @@ SEARCH is exact text and may be part of a line. Each SEARCH must match exactly o
 once, all replaced). A SEARCH line of only "..." stands for everything between the lines above it
 (which must match once) and the next match of the lines below it, so a long range is replaced without
 retyping it. If any block fails, nothing is written. -n prints the diff without writing.
+When SEARCH differs from the file only in indentation (tabs for spaces, or a common indent left out) and
+that match is unique, it is used and REPLACE gets the file's indentation. -b DIR copies each file into DIR
+before it is changed.
 """
 
 import argparse
 import difflib
 import os
 import re
+import shutil
 import sys
 import tempfile
 
@@ -53,7 +57,9 @@ def parse(text, default):
 		if last and (default is None or os.path.isfile(last)):
 			path = last
 		if path is None:
-			sys.exit(f'subst: block at line {start}: no file (give FILE or put the path above the block)')
+			inside = old and os.path.isfile(old[0].strip())
+			where = f' ({old[0].strip()} is inside the block: put it above {START})' if inside else ''
+			sys.exit(f'subst: block at line {start}: no file (give FILE or put the path above the block){where}')
 		blocks.append((path, ''.join(old), ''.join(new), start))
 		last = None
 	return blocks
@@ -73,6 +79,60 @@ def hint(text, old):
 	return ''
 
 
+INDENT = re.compile(r'[ \t]*')
+
+
+def adapt(text, old, new):
+	"""(text with the block applied, note) when SEARCH matches one place once indentation is ignored, else None."""
+	want, have = old.rstrip('\r\n').split('\n'), text.split('\n')
+	key = [w.strip() for w in want]
+	hits = [n for n in range(len(have) - len(want) + 1) if [h.strip() for h in have[n : n + len(want)]] == key]
+	if len(hits) != 1 or not any(key):
+		return None
+	n = hits[0]
+	pairs = [
+		(INDENT.match(w).group(), INDENT.match(h).group()) for w, h in zip(want, have[n:], strict=False) if w.strip()
+	]
+	s0, f0 = pairs[0]
+	prefix = f0[: len(f0) - len(s0)] if f0.endswith(s0) else None
+	if prefix is not None and all(f == prefix + s for s, f in pairs):
+		note, conv = ('indent added' if prefix else 'line ends'), lambda ind: prefix + ind
+	else:
+		# One side indents with tabs, the other with spaces: k spaces per tab, the same on every line.
+		ks = {
+			(len(s) / len(f) if f else (0 if not s else -1)) if set(s) <= {' '} and set(f) <= {'\t'} else -1
+			for s, f in pairs
+		}
+		kt = {
+			(len(f) / len(s) if s else (0 if not f else -1)) if set(s) <= {'\t'} and set(f) <= {' '} else -1
+			for s, f in pairs
+		}
+		ks.discard(0)
+		kt.discard(0)
+		if len(ks) == 1 and (k := ks.pop()) >= 1 and k == int(k):
+			k = int(k)
+			note = 'spaces made tabs'
+
+			def conv(ind):
+				w = ind.count('\t') * k + ind.count(' ')
+				return '\t' * (w // k) + ' ' * (w % k)
+		elif len(kt) == 1 and (k := kt.pop()) >= 1 and k == int(k):
+			k = int(k)
+			note = 'tabs made spaces'
+
+			def conv(ind):
+				return ' ' * (ind.count('\t') * k + ind.count(' '))
+		else:
+			return None
+	cr = '\r' if have[n].endswith('\r') else ''
+	rep = [] if not new else new.rstrip('\r\n').split('\n')
+	rep = [
+		(conv(INDENT.match(r).group()) + r[len(INDENT.match(r).group()) :] if r.strip() else r).rstrip('\r') + cr
+		for r in rep
+	]
+	return '\n'.join(have[:n] + rep + have[n + len(want) :]), f'indentation adapted ({note}) at line {n + 1}'
+
+
 def span(text, head, tail):
 	"""(start, end) of head, anything, tail in text, or why not; head must be there once."""
 	n = text.count(head)
@@ -88,12 +148,13 @@ def main():
 	ap.add_argument('file', nargs='?', help='file for the blocks before the first path line')
 	ap.add_argument('-n', '--dry-run', action='store_true', help='print the diff, write nothing')
 	ap.add_argument('-a', '--all', action='store_true', help='replace every occurrence (at least one)')
+	ap.add_argument('-b', '--backup', metavar='DIR', help='copy each file into DIR before changing it')
 	args = ap.parse_args()
 	blocks = parse(sys.stdin.read(), args.file)
 	if not blocks:
 		sys.exit(f'subst: no blocks on stdin (expected {START} / {MID} / {END})')
 
-	texts, orig, errors, counts = {}, {}, [], {}
+	texts, orig, errors, counts, notes = {}, {}, [], {}, {}
 	for path, search, replace, line in blocks:
 		old, new = search, replace
 		if path not in texts:
@@ -125,6 +186,11 @@ def main():
 			texts[path] = text[: at[0]] + new + text[at[1] :]
 			counts[path] = counts.get(path, 0) + 1
 			continue
+		if n == 0 and (done := adapt(text, search, replace)):
+			texts[path] = done[0]
+			counts[path] = counts.get(path, 0) + 1
+			notes.setdefault(path, []).append(done[1])
+			continue
 		if n == 0 or (n > 1 and not args.all):
 			why = 'not found' + hint(text, old) if n == 0 else f'found {n} times (add context, or -a)'
 			errors.append(f'{path}: block at line {line}: SEARCH {why}')
@@ -140,8 +206,15 @@ def main():
 		if args.dry_run:
 			sys.stdout.writelines(difflib.unified_diff(orig[path].splitlines(True), text.splitlines(True), path, path))
 			continue
-		# Temp file + rename: a crash never leaves a half-written file; the mode is kept.
 		real = os.path.realpath(path)
+		if args.backup:
+			os.makedirs(args.backup, exist_ok=True)
+			base, i = os.path.join(args.backup, os.path.basename(real)), 1
+			dest = base
+			while os.path.exists(dest):
+				dest, i = f'{base}.{i}', i + 1
+			shutil.copy2(real, dest)
+		# Temp file + rename: a crash never leaves a half-written file; the mode is kept.
 		fd, tmp = tempfile.mkstemp(dir=os.path.dirname(real), prefix='.subst-')
 		try:
 			with os.fdopen(fd, 'w', encoding='utf-8', newline='') as f:
@@ -151,7 +224,7 @@ def main():
 		except BaseException:
 			os.unlink(tmp)
 			raise
-		print(f'{path}: {counts[path]} replacement(s)')
+		print(f'{path}: {counts[path]} replacement(s)' + ''.join(f'; {x}' for x in notes.get(path, [])))
 
 
 if __name__ == '__main__':

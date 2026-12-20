@@ -67,9 +67,36 @@ class Subst(unittest.TestCase):
 		self.assertEqual(r.returncode, 0, r.stderr)
 		self.assertEqual(self.read(self.b), 'w\nw\ny\n')
 
+	def test_indentation_is_adapted(self):
+		# Spaces for the file's tab: REPLACE gets tabs too.
+		r = self.run_subst(block('    two', '    2\n        2b'), self.a)
+		self.assertEqual(r.returncode, 0, r.stderr)
+		self.assertIn('spaces made tabs', r.stdout)
+		self.assertEqual(self.read(self.a), 'one\n\t2\n\t\t2b\nthree\n')
+		# A common indent left out of the block.
+		with open(self.b, 'w') as f:
+			f.write('def f():\n    if x:\n        go()\n')
+		r = self.run_subst(block('if x:\n    go()', 'if y:\n    go()\n    stop()'), self.b)
+		self.assertEqual(r.returncode, 0, r.stderr)
+		self.assertEqual(self.read(self.b), 'def f():\n    if y:\n        go()\n        stop()\n')
+
 	def test_whitespace_hint(self):
-		r = self.run_subst(block('    two', '2'), self.a)
+		# Two places match once indentation is ignored: nothing is guessed.
+		with open(self.b, 'w') as f:
+			f.write('\tx\n  x\n')
+		r = self.run_subst(block('    x', 'y'), self.b)
 		self.assertIn('whitespace is ignored', r.stderr)
+
+	def test_backup_and_path_inside_block(self):
+		bak = os.path.join(self.d, 'bak')
+		self.assertEqual(self.run_subst(block('one', '1'), '-b', bak, self.a).returncode, 0)
+		self.assertEqual(self.run_subst(block('1', 'uno'), '-b', bak, self.a).returncode, 0)
+		with open(os.path.join(bak, 'a.txt')) as f:
+			self.assertEqual(f.read(), 'one\n\ttwo\nthree\n')
+		with open(os.path.join(bak, 'a.txt.1')) as f:
+			self.assertEqual(f.read(), '1\n\ttwo\nthree\n')
+		r = self.run_subst(f'<<<<<<< SEARCH\n{self.a}\nuno\n=======\nx\n>>>>>>> REPLACE\n')
+		self.assertIn('is inside the block', r.stderr)
 
 	def test_crlf_and_mode_and_symlink(self):
 		with open(self.a, 'w', newline='') as f:
