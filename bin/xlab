@@ -349,10 +349,10 @@ def send(win, tokens, when_idle=None):
 		pointer = (loc['X'], loc['Y'])
 	win = win and window(win)
 	# From inside the border, as `xlab win` and `shot --crop` count; xdotool --window counts from outside it.
-	ox, oy = origin(win) if win else (0, 0)
+	o = [0, 0]
 
 	def at(x, y):
-		return ['--', str(int(x) + ox), str(int(y) + oy)]
+		return ['--', str(int(x) + o[0]), str(int(y) + o[1])]
 
 	last = time.monotonic()
 	try:
@@ -361,6 +361,8 @@ def send(win, tokens, when_idle=None):
 			if pointer and idle_ms() < (time.monotonic() - last) * 1000 - 300:
 				print('xlab: the user is at the desktop; stopped', file=sys.stderr)
 				sys.exit(3)
+			if win and (name in BUTTONS or name == 'drag'):
+				o[:] = origin(win)  # per step: an earlier step may have moved the window
 			if name == 'wait':
 				time.sleep(float(a[0]))
 			elif name == 'focus':
