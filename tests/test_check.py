@@ -141,6 +141,25 @@ class Check(unittest.TestCase):
 		self.assertEqual(r.returncode, 0, r.stdout)
 		self.assertRegex(r.stdout, r'^ok   python3 -m unittest discover -s tests  \(\d+\.\ds\)\n$')
 
+	def test_project_venv_comes_first(self):
+		root = self.repo(
+			'venv',
+			{
+				'a.py': 'import os\n',
+				'tests/test_a.py': 'import unittest\n\n\nclass A(unittest.TestCase):\n\tdef test_a(self):\n\t\tpass\n',
+			},
+		)
+		marker = os.path.join(self.d, 'venv-used')
+		for name in ('python', 'python3'):
+			write(
+				os.path.join(root, '.venv', 'bin', name),
+				f'#!/bin/sh\ntouch {marker}\nexec {sys.executable} "$@"\n',
+				0o755,
+			)
+		r = self.run_check(root, '--only', 'test', env={**os.environ, 'PATH': f'{self.bin}:/usr/bin:/bin'})
+		self.assertEqual(r.returncode, 0, r.stdout)
+		self.assertTrue(os.path.exists(marker), r.stdout)
+
 	@unittest.skipUnless(shutil.which('git'), 'git not installed')
 	def test_default_dir_is_git_toplevel(self):
 		root = self.repo('top', {'Cargo.toml': '', 'sub/x.txt': ''})

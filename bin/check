@@ -9,7 +9,8 @@ package.json (its lint/typecheck/test scripts via the lockfile's package manager
 Markdown excluded), Markdown files (mdfmt --check, the JetBrains layout), shell scripts (shellcheck, shfmt -d),
 .clang-format (clang-format), stylua.toml, .github/workflows (actionlint).
 Tools are looked up in node_modules/.bin, on PATH, then in nvim's mason bin, then via uvx (ruff, basedpyright only);
-a missing tool is a skipped step.
+a missing tool is a skipped step. A .venv in DIR (in a git worktree: also in the main checkout) comes first on PATH,
+so python3, pytest and the linters are the project's own.
 
 Steps run one after another under nice, from DIR: "ok   NAME  (1.2s)", "FAIL NAME  (1.2s)" plus the last 30 lines of
 its output, "skip NAME  (why)". -v prints every step's full output. --fix runs the fixing variants of formatters and
@@ -158,6 +159,21 @@ def toplevel():
 	return r.stdout.strip() if r.returncode == 0 else os.getcwd()
 
 
+def use_venv():
+	"""Put the project's .venv first on PATH: here, or in the main checkout of a git worktree."""
+	try:
+		r = subprocess.run(['git', 'rev-parse', '--git-common-dir'], capture_output=True, text=True, check=False)
+		main = os.path.dirname(os.path.abspath(r.stdout.strip())) if r.returncode == 0 else None
+	except OSError:
+		main = None
+	for d in dict.fromkeys(filter(None, (os.getcwd(), main))):
+		venv = os.path.join(d, '.venv')
+		if os.path.exists(os.path.join(venv, 'bin', 'python')):
+			os.environ['VIRTUAL_ENV'] = venv
+			os.environ['PATH'] = os.path.join(venv, 'bin') + os.pathsep + os.environ.get('PATH', '')
+			return
+
+
 def main():
 	ap = argparse.ArgumentParser(
 		description=__doc__.split('\n')[0], formatter_class=argparse.RawDescriptionHelpFormatter
@@ -174,6 +190,7 @@ def main():
 	except OSError as e:
 		ap.error(f'{root}: {e.strerror}')
 	os.nice(10)
+	use_venv()
 	steps = [s for s in plan() if a.only in (None, s['kind'])]
 	if not steps:
 		print(f'check: nothing to check in {root}')
