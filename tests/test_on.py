@@ -44,14 +44,32 @@ class On(unittest.TestCase):
 		src = os.path.join(self.d, 'file.txt')
 		with open(src, 'w') as f:
 			f.write('data\n')
-		r = self.on('alpha', 'put', src, '~/in')
+		r = self.on('alpha', 'put', src, '~/in/')
 		self.assertEqual(r.returncode, 0, r.stderr)
 		self.assertIn('same as local', r.stdout)
 		out = os.path.join(self.d, 'back')
-		r = self.on('alpha', 'get', '~/in/file.txt', out)
+		r = self.on('alpha', 'get', '~/in/file.txt', out + '/')
 		self.assertEqual(r.returncode, 0, r.stderr)
 		with open(os.path.join(out, 'file.txt')) as f:
 			self.assertEqual(f.read(), 'data\n')
+
+	def test_one_source_takes_the_new_name(self):
+		src = os.path.join(self.d, 'one.txt')
+		with open(src, 'w') as f:
+			f.write('one\n')
+		r = self.on('alpha', 'put', src, '~/named/renamed.txt')
+		self.assertEqual(r.returncode, 0, r.stderr)
+		self.assertIn('renamed.txt', r.stdout)
+		self.assertIn('same as local', r.stdout)
+		# Onto a folder that exists it goes inside, as with cp; -t may come before the host.
+		self.assertEqual(self.on('-t', '20', 'alpha', 'put', src, '~/named').returncode, 0)
+		got = os.path.join(self.d, 'got.txt')
+		r = self.on('alpha', 'get', '~/named/renamed.txt', got)
+		self.assertEqual(r.returncode, 0, r.stderr)
+		with open(got) as f:
+			self.assertEqual(f.read(), 'one\n')
+		self.assertEqual(self.on('alpha', 'cat ~/named/one.txt').stdout, 'one\n')
+		self.assertEqual([n for n in os.listdir(self.d) if n.startswith('.on.')], [])
 
 	def test_many_prefixes_and_unreachable(self):
 		r = self.on('alpha,beta,down', 'echo hi')

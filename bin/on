@@ -2,14 +2,17 @@
 """on: run commands and copy files on your other machines, one way for every host.
 
 	on HOST [-t SECS] [-d] CMD...      run CMD there (one shell string); stdin and the exit code pass through
-	on HOST put SRC... DEST            copy files/folders into folder DEST there (tar over the same connection), print their sha256
-	on HOST get SRC... DEST            copy from there into local folder DEST
+	on HOST put SRC... DEST            copy files/folders there (tar over the same connection), print their sha256
+	on HOST get SRC... DEST            copy from there to local DEST
 	on all|H1,H2 [-t SECS] CMD...      run on several at once; every line prefixed "host: "
 	on -l                              list hosts
 
--d imports DISPLAY, DBUS_SESSION_BUS_ADDRESS and XAUTHORITY from the host's desktop session first. A host that
-is this machine runs locally. On another host ~/.local/bin comes first on PATH, so tools linked there are found
-although ssh skips the profile. Hosts come from $ON_HOSTS or ~/.config/on/hosts, one per line:
+DEST works as with cp: with one SRC it is the new name unless it is a folder or ends in /; with several SRCs it is
+a folder, made if missing. -t and -d may also come before HOST.
+
+-d imports DISPLAY, DBUS_SESSION_BUS_ADDRESS, XAUTHORITY and XDG_RUNTIME_DIR from the host's desktop session first.
+A host that is this machine runs locally. On another host ~/.local/bin comes first on PATH, so tools linked there are
+found although ssh skips the profile. Hosts come from $ON_HOSTS or ~/.config/on/hosts, one per line:
 
 	pc,desktop    ssh -o BatchMode=yes -o ConnectTimeout=15 me@desktop
 	phone         ssh -o BatchMode=yes -p 8022 "$(tailscale ip -4 phone)"
@@ -21,18 +24,34 @@ argument; it is run by sh, so $(...) is resolved at call time. A name equal to `
 import hashlib
 import os
 import shlex
+import shutil
 import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 
-# Exports the first desktop session's display variables, whatever the desktop.
+# Exports the desktop session's display variables, whatever the desktop: from the first process on the session bus
+# that most processes with a display share and whose socket exists, else the first with a display. A login process
+# (gnome-keyring) has no bus, a game container one only it can see, a test session (dbus-run-session) its own.
+# A display served by Xvfb, Xephyr or Xvnc belongs to a test session (xlab, another agent) and is skipped.
 DESKTOP_ENV = (
-	'for p in $(pgrep -u "$(id -u)"); do '
-	'e=$(tr "\\0" "\\n" < /proc/$p/environ 2>/dev/null | grep -E "^(DISPLAY|DBUS_SESSION_BUS_ADDRESS|XAUTHORITY)=") '
-	'&& echo "$e" | grep -q ^DISPLAY= && break; done; '
+	't=" $(pgrep -af "^[^ ]*(Xvfb|Xephyr|Xvnc) :[0-9]" | grep -oE " :[0-9]+( |$)" | tr -dc "0-9\\n" | tr "\\n" " ")"; '
+	'nl="\n"; c=; f=; for p in $(pgrep -u "$(id -u)"); do '
+	'e=$(tr "\\0" "\\n" 2>/dev/null < /proc/$p/environ | grep -E "^(DISPLAY|DBUS_SESSION_BUS_ADDRESS|XAUTHORITY)=") || continue; '
+	'd=${e#*DISPLAY=:}; [ "$d" != "$e" ] || continue; d=${d%%[!0-9]*}; [ -n "$d" ] || continue; '
+	'case "$t" in *" $d "*) continue ;; esac; [ -n "$f" ] || f=$e; '
+	's=${e#*DBUS_SESSION_BUS_ADDRESS=unix:path=}; [ "$s" != "$e" ] || s=-; s=${s%%"$nl"*}; s=${s%%[,\\;]*}; '
+	'c="$c$p $s$nl"; done; '
+	'b=$(printf %s "$c" | cut -d" " -f2 | sort | uniq -c | sort -rn | while read -r n s; do [ -S "$s" ] && { echo "$s"; break; }; done); '
+	'p=$(printf %s "$c" | while read -r q s; do [ -n "$b" ] && [ "$s" = "$b" ] && { echo "$q"; break; }; done); '
+	'e=$([ -n "$p" ] && tr "\\0" "\\n" 2>/dev/null < /proc/$p/environ | grep -E "^(DISPLAY|DBUS_SESSION_BUS_ADDRESS|XAUTHORITY)="); '
+	'[ -n "$e" ] || e=$f; '
 	'while IFS= read -r kv; do [ -n "$kv" ] && export "$kv"; done <<ON_EOF\n$e\nON_EOF\n'
+	# A container's Xauthority (Steam's pressure-vessel) is not on the host; ssh sets no runtime dir (pactl needs it).
+	'[ -z "$XAUTHORITY" ] || [ -r "$XAUTHORITY" ] || export XAUTHORITY="$HOME/.Xauthority"; '
+	'[ -n "$XDG_RUNTIME_DIR" ] || [ ! -d "/run/user/$(id -u)" ] || export XDG_RUNTIME_DIR="/run/user/$(id -u)"; '
 )
 
 
@@ -88,12 +107,19 @@ def put(h, srcs, dest, timeout):
 	for s in map(os.path.abspath, srcs):
 		tar += ['-C', os.path.dirname(s), os.path.basename(s)]
 	names = ' '.join(shlex.quote(os.path.basename(os.path.abspath(s))) for s in srcs)
-	d = remote_path(dest)
+	d = remote_path(dest.rstrip('/') or '/')
 	# Files get a sha256 to compare with the local one; folders a file count.
-	cmd = (
-		f'mkdir -p {d} && tar -xf - -C {d} && cd {d} && for f in {names}; do '
-		'if [ -d "$f" ]; then echo "$f/ $(find "$f" -type f | wc -l) files"; else sha256sum "$f"; fi; done'
-	)
+	report = 'for f in {}; do if [ -d "$f" ]; then echo "$f/ $(find "$f" -type f | wc -l) files"; else sha256sum "$f"; fi; done'
+	into = f'mkdir -p {d} && tar -xf - -C {d} && cd {d} && ' + report.format(names)
+	cmd = into
+	if len(srcs) == 1 and not dest.endswith('/'):
+		# As cp: one SRC onto a path that is not a folder takes that name. Unpacked beside it, then renamed.
+		name = shlex.quote(os.path.basename(os.path.abspath(srcs[0])))
+		rename = (
+			f'p=$(dirname {d}) && mkdir -p "$p" && t=$(mktemp -d "$p/.on.XXXXXX") && tar -xf - -C "$t" && '
+			f'mv "$t"/{name} {d} && rmdir "$t" && cd "$p" && f=$(basename {d}) && ' + report.format('"$f"')
+		)
+		cmd = f'if [ -d {d} ]; then {into}; else {rename}; fi'
 	with subprocess.Popen(tar, stdout=subprocess.PIPE) as t:
 		r = run(h, cmd, timeout, stdin=t.stdout, capture=True)
 	sys.stderr.write(r.stderr or '')
@@ -101,6 +127,7 @@ def put(h, srcs, dest, timeout):
 		parts = line.split()
 		if len(parts) == 2 and len(parts[0]) == 64:
 			local = next((s for s in srcs if os.path.basename(os.path.abspath(s)) == parts[1]), None)
+			local = local or (srcs[0] if len(srcs) == 1 else None)
 			with open(local or os.devnull, 'rb') as f:
 				ok = local and hashlib.sha256(f.read()).hexdigest() == parts[0]
 			print(f'{parts[1]}  {parts[0][:16]}  {"same as local" if ok else "DIFFERS FROM LOCAL"}')
@@ -116,19 +143,34 @@ def remote_dir(s):
 
 
 def get(h, srcs, dest, timeout):
-	os.makedirs(dest, exist_ok=True)
+	# As cp: one SRC onto a path that is not a folder takes that name.
+	rename = len(srcs) == 1 and not dest.endswith('/') and not os.path.isdir(dest)
+	if rename:
+		parent = os.path.dirname(os.path.abspath(dest))
+		os.makedirs(parent, exist_ok=True)
+		into = tempfile.mkdtemp(prefix='.on.', dir=parent)
+	else:
+		os.makedirs(dest, exist_ok=True)
+		into = dest
 	parts = ' '.join(f'-C {remote_dir(s)} {shlex.quote(os.path.basename(s.rstrip("/")))}' for s in srcs)
 	# Only the members asked for: the far side builds the archive and could add others.
 	names = [os.path.basename(s.rstrip('/')) for s in srcs]
-	with subprocess.Popen(['tar', '-xvf', '-', '-C', dest, '--', *names], stdin=subprocess.PIPE) as t:
-		try:
-			p = subprocess.run(argv(h, f'tar -cf - {parts}'), stdout=t.stdin, timeout=timeout, check=False)
-		except subprocess.TimeoutExpired:
-			print(f'on: {h["name"]}: timed out after {timeout}s', file=sys.stderr)
-			return 124
-		finally:
-			t.stdin.close()
-	return p.returncode or t.returncode
+	try:
+		with subprocess.Popen(['tar', '-xvf', '-', '-C', into, '--', *names], stdin=subprocess.PIPE) as t:
+			try:
+				p = subprocess.run(argv(h, f'tar -cf - {parts}'), stdout=t.stdin, timeout=timeout, check=False)
+			except subprocess.TimeoutExpired:
+				print(f'on: {h["name"]}: timed out after {timeout}s', file=sys.stderr)
+				return 124
+			finally:
+				t.stdin.close()
+		code = p.returncode or t.returncode
+		if rename and not code:
+			os.replace(os.path.join(into, names[0]), dest)
+		return code
+	finally:
+		if rename:
+			shutil.rmtree(into, ignore_errors=True)
 
 
 def many(targets, cmd, timeout):
@@ -176,15 +218,23 @@ def main():
 			names = ','.join(n for n, v in hs.items() if v is h)
 			print(f'{names:24} {"(this machine)" if h["local"] else h["prefix"]}')
 		return 0
-	target, args = args[0].lower(), args[1:]
 	timeout, desktop = None, False
-	while args and args[0] in ('-t', '-d'):
-		if args[0] == '-t' and len(args) > 1:
-			timeout, args = float(args[1]), args[2:]
-		elif args[0] == '-d':
-			desktop, args = True, args[1:]
-		else:
-			break
+
+	def flags(args):
+		nonlocal timeout, desktop
+		while args and args[0] in ('-t', '-d'):
+			if args[0] == '-t' and len(args) > 1:
+				timeout, args = float(args[1]), args[2:]
+			elif args[0] == '-d':
+				desktop, args = True, args[1:]
+			else:
+				break
+		return args
+
+	args = flags(args)
+	if not args:
+		sys.exit('on: no host')
+	target, args = args[0].lower(), flags(args[1:])
 	if target == 'all':
 		targets = list({id(h): h for h in hs.values()}.values())
 	else:
