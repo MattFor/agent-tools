@@ -62,6 +62,18 @@ class Usage(unittest.TestCase):
 			[sys.executable, BIN, *args], check=False, capture_output=True, text=True, env=self.env(**kw)
 		)
 
+	def test_token_goes_to_no_other_host(self):
+		for url in (
+			'http://192.0.2.1/u',
+			f'http://localhost:x@192.0.2.1:{self.srv.server_port}/u',
+			'https://a.example/',
+		):
+			env = {**self.env(), 'CLAUDE_USAGE_URL': url}
+			r = subprocess.run([sys.executable, BIN], check=False, capture_output=True, text=True, env=env)
+			self.assertEqual(r.returncode, 2, r.stderr)
+			self.assertIn('this machine', r.stderr)
+		self.assertEqual(self.hits, [])
+
 	def test_lines_and_token_never_printed(self):
 		r = self.run_usage()
 		self.assertEqual(r.returncode, 0, r.stderr)

@@ -5,7 +5,8 @@
 
 One line per window: name (5h, 7d, plus model-specific ones such as "opus 7d"), percent used, reset time in local
 time and "in Xh Ym". Reads the OAuth token from ~/.claude/.credentials.json ($CLAUDE_CONFIG_DIR/.credentials.json)
-and asks api.anthropic.com/api/oauth/usage; the token is never printed. $CLAUDE_USAGE_URL replaces that URL.
+and asks api.anthropic.com/api/oauth/usage; the token is never printed. $CLAUDE_USAGE_URL replaces that URL with one
+on this machine (for tests).
 --json prints the raw response instead. --fail-above N exits 1 when any window is at or above N percent: use it
 before starting many agents, or to pace work against the 5-hour and weekly limits.
 --watch SECS repeats and prints again only when a window changes. The endpoint rate-limits frequent polling, so
@@ -21,6 +22,7 @@ import os
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime
 
@@ -48,8 +50,12 @@ def token():
 
 
 def fetch():
+	url = os.environ.get('CLAUDE_USAGE_URL') or URL
+	# The login token goes along, so no variable may send it to another host.
+	if url != URL and urllib.parse.urlsplit(url).hostname not in ('127.0.0.1', 'localhost', '::1'):
+		raise Fail('CLAUDE_USAGE_URL must point at this machine', 2)
 	req = urllib.request.Request(
-		os.environ.get('CLAUDE_USAGE_URL') or URL,
+		url,
 		headers={'Authorization': 'Bearer ' + token(), 'anthropic-beta': 'oauth-2025-04-20'},
 	)
 	try:
