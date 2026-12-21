@@ -30,7 +30,7 @@ def utc(t):
 class Postmortem(unittest.TestCase):
 	def setUp(self):
 		self.d = tempfile.mkdtemp()
-		self.t1 = int(time.time()) - 3 * 86400  # the next boot; well before this machine's own boot
+		self.t1 = int(time.time()) - 400 * 86400  # the next boot; before this machine's own boot, however long it is up
 		self.t0 = self.t1 - 7200
 
 	def run_pm(self, records, *args):
