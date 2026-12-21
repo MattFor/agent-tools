@@ -8,8 +8,10 @@ Repos: the ones given, plus every non-archived, non-fork repo of --owner; none g
 One line per PR: "OWNER/REPO #12  pass|FAIL|pending|none  CLEAN|BEHIND|DIRTY|...  title" (checks, then merge state).
 --merge runs gh pr merge --delete-branch on each PR whose checks all passed and that GitHub calls MERGEABLE, and
 re-reads the repo after every merge. A PR without any checks is skipped unless --no-checks-ok is given too. A PR that
-conflicts now is left for the bot to rebase. Nothing is forced, closed or approved. --bots names the authors to match
-(dependabot, renovate; "app/" and "[bot]" are ignored).
+conflicts now is left for the bot to rebase. A merge fails when the PR got a new commit since its checks were read.
+Nothing is forced, closed or approved. --bots names the authors to match (dependabot, renovate; "app/" and "[bot]" are
+ignored). dependabot and renovate match the bots only, never a user account with that name; any other name matches a user
+account too, such as the one a self-hosted Renovate runs as.
 
 Exit 0 when nothing failed, 1 when a listed PR has failing checks or a merge failed, 2 on usage/setup errors.
 """
@@ -22,7 +24,8 @@ import sys
 import time
 from typing import NoReturn
 
-FIELDS = 'number,title,author,mergeable,mergeStateStatus,statusCheckRollup,url'
+FIELDS = 'number,title,author,headRefOid,mergeable,mergeStateStatus,statusCheckRollup,url'
+BOTS = ('dependabot', 'renovate')
 GOOD = ('SUCCESS', 'NEUTRAL', 'SKIPPED')
 WAITING = ('PENDING', 'EXPECTED', 'QUEUED', 'IN_PROGRESS', 'WAITING', 'REQUESTED')
 # GitHub refuses these merges whatever the checks say.
@@ -49,6 +52,12 @@ def gh(*args):
 def norm(login):
 	"""'app/dependabot' (gh pr list) and 'dependabot[bot]' (REST) are the same bot."""
 	return login.strip().lower().removeprefix('app/').removesuffix('[bot]')
+
+
+def from_bot(p, bots):
+	author = p.get('author') or {}
+	name = norm(author.get('login', ''))
+	return name in bots and (bool(author.get('is_bot')) or name not in BOTS)
 
 
 def checks(rollup):
@@ -79,9 +88,7 @@ def read(repo, bots, settle):
 			prs = json.loads(out)
 		except ValueError as e:
 			raise Fail(f'gh pr list: {e}') from e
-		prs = sorted(
-			(p for p in prs if norm((p.get('author') or {}).get('login', '')) in bots), key=lambda p: p['number']
-		)
+		prs = sorted((p for p in prs if from_bot(p, bots)), key=lambda p: p['number'])
 		# Right after a merge GitHub still works out whether the other PRs conflict.
 		if not (settle and any(p['mergeable'] == 'UNKNOWN' for p in prs)):
 			break
@@ -118,7 +125,8 @@ def merge_ready(repo, prs, a, bots):
 			break
 		n = pr['number']
 		tried.add(n)
-		code, _, err = gh('pr', 'merge', str(n), '-R', repo, f'--{a.method}', '--delete-branch')
+		head = ('--match-head-commit', pr['headRefOid'])  # the commit whose checks passed, not one pushed since
+		code, _, err = gh('pr', 'merge', str(n), '-R', repo, f'--{a.method}', '--delete-branch', *head)
 		if code:
 			failed = True
 			print(f'  #{n} merge FAILED: {err}')
@@ -158,7 +166,7 @@ def main():
 	ap.add_argument('--merge', action='store_true')
 	ap.add_argument('--no-checks-ok', action='store_true')
 	ap.add_argument('--method', choices=('squash', 'merge', 'rebase'), default='squash')
-	ap.add_argument('--bots', default='dependabot,renovate')
+	ap.add_argument('--bots', default=','.join(BOTS))
 	a = ap.parse_args()
 	for r in a.repos:
 		if not re.fullmatch(r'[^/\s]+/[^/\s]+', r):

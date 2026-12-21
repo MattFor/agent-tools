@@ -40,11 +40,12 @@ def check(x):
 	return {'__typename': 'CheckRun', 'status': 'COMPLETED', 'conclusion': x}
 
 
-def pr(n, login='app/dependabot', checks=('SUCCESS',), mergeable='MERGEABLE', state='CLEAN'):
+def pr(n, login='app/dependabot', checks=('SUCCESS',), mergeable='MERGEABLE', state='CLEAN', bot=True):
 	return {
 		'number': n,
 		'title': f'Bump dep{n} from 1 to 2',
-		'author': {'is_bot': True, 'login': login},
+		'author': {'is_bot': bot, 'login': login},
+		'headRefOid': f'sha{n}',
 		'mergeable': mergeable,
 		'mergeStateStatus': state,
 		'url': f'https://github.com/o/r/pull/{n}',
@@ -139,8 +140,8 @@ class GhDependabot(unittest.TestCase):
 		self.assertEqual(
 			self.calls('pr', 'merge'),
 			[
-				['pr', 'merge', '1', '-R', 'o/r', '--squash', '--delete-branch'],
-				['pr', 'merge', '8', '-R', 'o/r', '--squash', '--delete-branch'],
+				['pr', 'merge', '1', '-R', 'o/r', '--squash', '--delete-branch', '--match-head-commit', 'sha1'],
+				['pr', 'merge', '8', '-R', 'o/r', '--squash', '--delete-branch', '--match-head-commit', 'sha8'],
 			],
 		)
 		self.assertEqual(len(self.calls('pr', 'list')), 3)
@@ -155,7 +156,23 @@ class GhDependabot(unittest.TestCase):
 		self.prs([pr(4, checks=[])], [])
 		r = self.run_tool('o/r', '--merge', '--no-checks-ok', '--method', 'rebase')
 		self.assertEqual(r.returncode, 0, r.stderr)
-		self.assertEqual(self.calls('pr', 'merge'), [['pr', 'merge', '4', '-R', 'o/r', '--rebase', '--delete-branch']])
+		self.assertEqual(
+			self.calls('pr', 'merge'),
+			[['pr', 'merge', '4', '-R', 'o/r', '--rebase', '--delete-branch', '--match-head-commit', 'sha4']],
+		)
+
+	def test_a_user_named_like_a_bot_never_matches(self):
+		self.prs([pr(1, login='dependabot', bot=False), pr(2, login='renovate', bot=False)])
+		r = self.run_tool('o/r', '--merge')
+		self.assertEqual(r.returncode, 0, r.stderr)
+		self.assertIn('no open pull requests', r.stdout)
+		self.assertEqual(self.calls('pr', 'merge'), [])
+
+	def test_a_named_user_account_matches(self):
+		self.prs([pr(1, login='my-updates', bot=False), pr(2, login='renovate', bot=False)])
+		r = self.run_tool('o/r', '--bots', 'renovate,my-updates')
+		self.assertIn('o/r #1', r.stdout)
+		self.assertNotIn('#2', r.stdout)
 
 	def test_conflict_after_a_merge_is_left_to_the_bot(self):
 		self.prs([pr(1), pr(2)], [pr(2, mergeable='CONFLICTING', state='DIRTY')])
