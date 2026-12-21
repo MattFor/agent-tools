@@ -6,14 +6,15 @@
 PATH defaults to $HOME. Lists what regenerates or is disposable, biggest first: Rust target/ dirs, node_modules,
 Python venvs and caches, build/dist/.next/.gradle/.parcel-cache beside a project file (not when git tracks files in
 it: then it is source), ~/.cache subdirs and other tool caches, the trash, core dumps, and big old files in
-~/downloads. One row per item: size, age (of the newest file inside), kind, path, the command that frees it; then a
-total. Symlinks are never followed, each PATH stays on its filesystem, and sizes are disk blocks with hard links
-counted once.
+~/downloads. A ~/.cache subdir that holds git checkouts is marked for review, because they can hold unsaved work.
+One row per item: size, age (of the newest file inside), kind, path, the command that frees it; then a total. Symlinks
+are never followed, each PATH stays on its filesystem, and sizes are disk blocks with hard links counted once.
 --min is the smallest size shown (K, M, G, T suffixes), --older the age in days a download needs (30), -n the number of
 rows (40). --json prints a list of objects (path, size in bytes, age_days, kind, hint) instead of rows.
 """
 
 import argparse
+import glob
 import json
 import os
 import re
@@ -62,6 +63,12 @@ CORE = re.compile(r'core(\.\d+)?')
 OTHERS = ('docker system df', 'podman system df', 'journalctl --disk-usage', 'flatpak uninstall --unused')
 
 
+def holds_checkout(path):
+	"""Whether path is a git checkout or worktree, or holds one up to two levels down."""
+	subs = (os.path.join(glob.escape(path), sub, '.git') for sub in ('', '*', '*/*'))
+	return any(glob.glob(s, include_hidden=True) for s in subs)
+
+
 def tracked(path):
 	"""True when git tracks files in this folder."""
 	cmd = ['git', '-c', 'core.fsmonitor=false', '-C', os.path.dirname(path), 'ls-files', '-z', '--']
@@ -78,6 +85,8 @@ def classify(e, siblings):
 	if not e.is_dir(follow_symlinks=False):
 		return ('core', 'rm') if CORE.fullmatch(e.name) and e.is_file(follow_symlinks=False) else None
 	if os.path.dirname(e.path) == CACHE_HOME:
+		if holds_checkout(e.path):
+			return 'checkouts', 'review for unsaved work, then rm'
 		return 'cache', 'rm -rf'
 	if e.name == 'target' and ('Cargo.toml' in siblings or os.path.exists(os.path.join(e.path, 'CACHEDIR.TAG'))):
 		return 'rust-target', 'cargo clean'

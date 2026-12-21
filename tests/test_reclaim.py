@@ -87,6 +87,17 @@ class Reclaim(unittest.TestCase):
 		paths = [os.path.relpath(i['path'], self.d) for i in self.items(self.p('src'), '--min', '1K')]
 		self.assertEqual(paths, ['src/dist'])
 
+	def test_cache_dir_with_a_worktree_is_for_review(self):
+		# A linked worktree has a .git file, not a directory.
+		for wt in ('wt/feature', 'hid/.a/b'):
+			blob(self.p(f'.cache/{wt}/big'), 200 * K)
+			open(self.p(f'.cache/{wt}/.git'), 'w').close()
+		items = {os.path.relpath(i['path'], self.d): i for i in self.items(self.d, '--min', '1K')}
+		for name in ('wt', 'hid'):
+			self.assertEqual(items[f'.cache/{name}']['kind'], 'checkouts')
+			self.assertIn('review', items[f'.cache/{name}']['hint'])
+		self.assertEqual(items['.cache/foo']['hint'], 'rm -rf')
+
 	def test_sizes_sorted_hard_links_once_and_symlinks_ignored(self):
 		items = self.items(self.d, '--min', '1K')
 		sizes = [i['size'] for i in items]
