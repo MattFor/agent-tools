@@ -58,6 +58,14 @@ class Jshape(unittest.TestCase):
 		self.assertIn('.items[1].extra = null', r.stdout.splitlines())
 		self.assertIn('.["odd key"] = true', r.stdout.splitlines())
 
+	def test_control_characters_stay_escaped(self):
+		text = '{"k\\u001b]52;c;UFdORUQ=\\u0007": "v\\u009b"}'
+		for args in ((), ('--paths',)):
+			r = self.run_jshape(*args, '-', stdin=text)
+			self.assertEqual(r.returncode, 0, r.stderr)
+			self.assertNotRegex(r.stdout, '[\x1b\x07\x9b]')
+			self.assertIn('\\u001b]52', r.stdout)
+
 	def test_bad_input(self):
 		r = self.run_jshape('-', stdin='{nope')
 		self.assertNotEqual(r.returncode, 0)

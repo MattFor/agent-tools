@@ -40,6 +40,7 @@ ISO_UTC = re.compile(r'^(\d{4}-\d\d-\d\d)[_T](\d\d:\d\d:\d\d(?:\.\d+)?)\s')  # s
 ISO_TZ = re.compile(r'^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:[+-]\d\d:\d\d|Z))\s')  # rsyslog
 BSD = re.compile(r'^([A-Z][a-z]{2}) +(\d+) (\d\d:\d\d:\d\d)\s')  # classic syslog, local time
 TAI = re.compile(r'^@([0-9a-f]{24})\s')
+CONTROL = re.compile(r'[\x00-\x08\x0b-\x1f\x7f-\x9f]')
 DISK_MSG = re.compile(
 	r'nvme|ext4|btrfs|xfs|i/o error|blk_update|mce|hardware error|aer|recover|orphan|reset', re.IGNORECASE
 )
@@ -339,7 +340,10 @@ def show_logs(b, n, start, end, last, home, log):
 					count += 1
 					continue
 				if prev is not None:
-					print(f'  {prev.replace(chr(0), "")[:200]}' + (f'  (x{count})' if count > 1 else ''))
+					# Programs log what they were given, a page's console text too: it must not drive the terminal.
+					print(
+						f'  {CONTROL.sub("?", prev.replace(chr(0), ""))[:200]}' + (f'  (x{count})' if count > 1 else '')
+					)
 				prev, count = x, 1
 	for p in (f'{log}/Xorg.0.log', f'{log}/Xorg.0.log.old', f'{home}/.local/share/xorg/Xorg.0.log.old'):
 		if os.path.isfile(p) and b and b['start'] <= os.path.getmtime(p) <= end:

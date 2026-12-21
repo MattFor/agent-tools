@@ -121,13 +121,22 @@ class Waitfor(unittest.TestCase):
 			p.kill()
 			p.wait()
 
+	def test_log_text_cannot_drive_the_terminal(self):
+		path = os.path.join(self.d, 'esc.log')
+		write(path, 'ready \x1b]52;c;UFdORUQ=\x07\n')
+		r = self.run_waitfor('log', path, 'ready')
+		self.assertEqual(r.returncode, 0, r.stderr)
+		self.assertIn('ready ␛]52;c;UFdORUQ=␇', r.stdout)
+		r = self.run_waitfor('-t', '0.2', 'log', path, 'never')
+		self.assertNotIn('\x1b', r.stderr)
+
 	def test_ci_run_new_and_failed_job_log(self):
 		# A fake gh: run 7 failed; its job log ends in cleanup lines after the error.
 		bin_dir = os.path.join(self.d, 'bin')
 		os.makedirs(bin_dir)
 		run = '{"databaseId":7,"status":"completed","conclusion":"failure","url":"u7","workflowName":"CI","createdAt":"2020-01-01T00:00:00Z"}'
 		run8 = run.replace('7', '8').replace('"completed","conclusion":"failure"', '"in_progress","conclusion":""')
-		log = '2026-12-19T10:00:00Z compile\\n2026-12-19T10:00:01Z ##[error]boom\\nPost job cleanup.\\nnoise'
+		log = '2026-12-19T10:00:00Z compile \\033[31mred\\033[0m \\033]52;c;UFdORUQ=\\007\\n2026-12-19T10:00:01Z ##[error]boom\\nPost job cleanup.\\nnoise'
 		write(
 			os.path.join(bin_dir, 'gh'),
 			'#!/bin/sh\n'
@@ -152,6 +161,7 @@ class Waitfor(unittest.TestCase):
 		self.assertIn('failure u7 CI', r.stdout)
 		self.assertIn('##[error]boom', r.stdout)
 		self.assertNotIn('noise', r.stdout)
+		self.assertIn('compile red ␛]52;c;UFdORUQ=␇', r.stdout)
 		# A failed job ends the wait while its run still goes on.
 		r = wf('-t', '5', 'ci', '-R', 'o/r', '--run', '8', '--fail-fast')
 		self.assertEqual(r.returncode, 1, r.stderr)

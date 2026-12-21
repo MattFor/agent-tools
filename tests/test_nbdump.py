@@ -94,6 +94,16 @@ class Nbdump(unittest.TestCase):
 		self.assertEqual(lines[1], '=== [2] code exec=2')
 		self.assertNotIn('[1]', r.stdout)
 
+	def test_control_characters_print_as_symbols(self):
+		cell = {'cell_type': 'code', 'source': ['a \x1b]52;c;UFdORUQ=\x07'], 'execution_count': 1}
+		cell['outputs'] = [{'output_type': 'stream', 'name': 'stdout', 'text': ['b \x1b]0;title\x07\n']}]
+		with open(self.path, 'w') as f:
+			json.dump({'cells': [cell]}, f)
+		r = self.run_nbdump()
+		self.assertNotIn('\x1b', r.stdout)
+		self.assertIn('a ␛]52;c;UFdORUQ=␇', r.stdout)
+		self.assertIn('b ␛]0;title␇', r.stdout)
+
 	def test_cap(self):
 		r = self.run_nbdump('3', '-t', '100')
 		self.assertIn('x' * 50 + '\n… [400 chars cut] …\n' + 'x' * 50 + '\n', r.stdout)

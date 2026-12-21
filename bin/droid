@@ -61,11 +61,17 @@ BOUNDS = re.compile(r'\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]')
 LOGLINE = re.compile(r'\S+\s+\S+\s+(\d+)\s+\d+\s+([VDIWEF])\s+(.*?)\s*: ')
 FATAL = re.compile(r'FATAL EXCEPTION|Fatal signal|ANR in |has died|Force finishing|>>> .* <<<')
 CRASH_TAGS = ('AndroidRuntime', 'DEBUG')
+CONTROL = re.compile(r'[\x00-\x08\x0b-\x1f\x7f-\x9f]')
 
 
 def die(msg, code=1):
 	print(f'droid: {msg}', file=sys.stderr)
 	sys.exit(code)
+
+
+def visible(s):
+	"""Control characters as symbols (ESC as ␛): what an app logs must not drive the terminal it is printed to."""
+	return CONTROL.sub(lambda m: chr(0x2400 + ord(m[0])) if m[0] < ' ' else '␡' if m[0] == '\x7f' else '?', s)
 
 
 def config():
@@ -451,11 +457,12 @@ def device_command(a, dev):
 			since = f'''-T "$(date -d @$(($(date +%s) - {a.since})) '+%m-%d %H:%M:%S.000')"'''
 		if a.fatal:
 			log = sh(f'logcat -d -v threadtime -b main,system,crash {since}')
-			print('\n'.join(fatal_lines(log, a.pkg, pids)))
+			print(visible('\n'.join(fatal_lines(log, a.pkg, pids))))
 		elif not pids:
 			die(f'{a.pkg} is not running (--fatal reads the crashes of ended processes)')
 		else:
-			sys.stdout.write(sh(f'for p in {" ".join(pids)}; do logcat -d -v threadtime --pid=$p {since}; done'))
+			log = sh(f'for p in {" ".join(pids)}; do logcat -d -v threadtime --pid=$p {since}; done')
+			sys.stdout.write(visible(log.replace('\r\n', '\n')))
 	elif a.cmd == 'fps':
 		sf = 'dumpsys SurfaceFlinger'
 		script = (

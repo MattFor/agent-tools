@@ -198,6 +198,12 @@ class Droid(unittest.TestCase):
 		self.assertEqual(r.returncode, 1)
 		self.assertIn('not running', r.stderr)
 
+	def test_log_cannot_drive_the_terminal(self):
+		rules = [{'args': ['pidof'], 'out': '4000'}, {'args': ['logcat'], 'out': 'x \x1b]52;c;UFdORUQ=\x07\n'}, ONE]
+		r = self.droid('log', 'com.x', rules=rules)
+		self.assertEqual(r.returncode, 0, r.stderr)
+		self.assertIn('x ␛]52;c;UFdORUQ=␇', r.stdout)
+
 	def test_app(self):
 		ls = 'drwxrws--- 3 u0_a1 ext_data_rw 4096 2026-01-01 10:00 /sdcard/Android/data/com.x\n'
 		rules = [

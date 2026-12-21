@@ -18,6 +18,7 @@ import sys
 ANSI = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
 # Text before a lone \r was overwritten on screen (tqdm, Keras progress bars).
 OVERWRITTEN = re.compile(r'[^\n]*\r(?!\n)')
+CONTROL = re.compile(r'[\x00-\x08\x0b-\x1f\x7f-\x9f]')
 KINDS = {'stream': None, 'execute_result': 'result', 'display_data': 'display', 'error': 'error'}
 
 
@@ -27,6 +28,11 @@ def text(v):
 
 def clean(s):
 	return OVERWRITTEN.sub('', ANSI.sub('', s))
+
+
+def visible(s):
+	"""Control characters as symbols (ESC as ␛): a notebook must not drive the terminal it is printed to."""
+	return CONTROL.sub(lambda m: chr(0x2400 + ord(m[0])) if m[0] < ' ' else '␡' if m[0] == '\x7f' else '?', s)
 
 
 def cap(s, n):
@@ -102,7 +108,7 @@ def main():
 				head, body = output(o)
 				out += [f'--- {head}', cap(body.rstrip('\n'), a.t)]
 	try:
-		print('\n'.join(out))
+		print(visible('\n'.join(out)))
 	except BrokenPipeError:
 		sys.stderr.close()
 

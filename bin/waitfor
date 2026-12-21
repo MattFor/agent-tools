@@ -40,6 +40,12 @@ def die(msg):
 
 
 OPTS = {'quiet': False}
+CONTROL = re.compile(r'[\x00-\x08\x0b-\x1f\x7f-\x9f]')
+
+
+def visible(s):
+	"""Control characters as symbols (ESC as ␛): a log line must not drive the terminal it is printed to."""
+	return CONTROL.sub(lambda m: chr(0x2400 + ord(m[0])) if m[0] < ' ' else '␡' if m[0] == '\x7f' else '?', s)
 
 
 def poll(check, timeout, interval):
@@ -50,10 +56,10 @@ def poll(check, timeout, interval):
 		took = time.monotonic() - start
 		if ok:
 			if not OPTS['quiet']:
-				print(f'{msg} after {took:.1f}s')
+				print(visible(f'{msg} after {took:.1f}s'))
 			return
 		if took >= timeout:
-			print(f'waitfor: timed out after {timeout:g}s: {msg}', file=sys.stderr)
+			print(visible(f'waitfor: timed out after {timeout:g}s: {msg}'), file=sys.stderr)
 			sys.exit(124)
 		time.sleep(min(interval, timeout - took))
 
@@ -226,7 +232,7 @@ def job_logs(run, repo):
 			else next((i for i, s in enumerate(lines) if s.startswith('Post job cleanup')), len(lines))
 		)
 		print(f'--- {run["workflowName"]} / {j["name"]} (failure), 40 lines up to its last error:')
-		print('\n'.join(lines[max(0, end - 40) : end]))
+		print(visible('\n'.join(lines[max(0, end - 40) : end])))
 	return True
 
 
@@ -293,7 +299,7 @@ def ci(a):
 		if not job_logs(x, a.repo):
 			_, out, err = gh(['run', 'view', str(x['databaseId']), '--log-failed'], a.repo)
 			print(f'--- {x["workflowName"]} ({x["conclusion"]}), last 40 lines of failed steps:')
-			print('\n'.join((out.rstrip() or err).split('\n')[-40:]))
+			print(visible('\n'.join((out.rstrip() or err).split('\n')[-40:])))
 	sys.exit(1 if bad else 0)
 
 
