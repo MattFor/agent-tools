@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """subst: exact search/replace edits from SEARCH/REPLACE blocks on stdin, all-or-nothing.
 
-	subst [-n] [-a] [FILE] <<'EOF'
+	subst [-n] [-a] [-b DIR] [FILE] <<'EOF'
 	<<<<<<< SEARCH
 	exact old text
 	=======
@@ -15,6 +15,7 @@ SEARCH is exact text and may be part of a line. Each SEARCH must match exactly o
 once, all replaced). A SEARCH line of only "..." stands for everything between the lines above it
 (which must match once) and the next match of the lines below it, so a long range is replaced without
 retyping it. If any block fails, nothing is written. -n prints the diff without writing.
+The first ======= line ends SEARCH: a block whose SEARCH holds such a line itself is refused (use a "..." range).
 When SEARCH differs from the file only in indentation (tabs for spaces, or a common indent left out) and
 that match is unique, it is used and REPLACE gets the file's indentation. -b DIR copies each file into DIR
 before it is changed.
@@ -79,12 +80,21 @@ def hint(text, old):
 	return ''
 
 
+def ambiguous(text, old, new):
+	"""True when SEARCH could also end at a later ======= line of the block: the file holds that longer text too."""
+	text, lines = text.replace('\r\n', '\n'), new.splitlines(keepends=True)
+	return any(
+		x.rstrip('\r\n') == MID and (old + MID + '\n' + ''.join(lines[:i])).removesuffix('\n') in text
+		for i, x in enumerate(lines)
+	)
+
+
 INDENT = re.compile(r'[ \t]*')
 
 
 def adapt(text, old, new):
 	"""(text with the block applied, note) when SEARCH matches one place once indentation is ignored, else None."""
-	want, have = old.rstrip('\r\n').split('\n'), text.split('\n')
+	want, have = old.removesuffix('\n').split('\n'), text.split('\n')
 	key = [w.strip() for w in want]
 	hits = [n for n in range(len(have) - len(want) + 1) if [h.strip() for h in have[n : n + len(want)]] == key]
 	if len(hits) != 1 or not any(key):
@@ -125,7 +135,7 @@ def adapt(text, old, new):
 		else:
 			return None
 	cr = '\r' if have[n].endswith('\r') else ''
-	rep = [] if not new else new.rstrip('\r\n').split('\n')
+	rep = [] if not new else new.removesuffix('\n').split('\n')
 	rep = [
 		(conv(INDENT.match(r).group()) + r[len(INDENT.match(r).group()) :] if r.strip() else r).rstrip('\r') + cr
 		for r in rep
@@ -144,7 +154,10 @@ def span(text, head, tail):
 
 
 def main():
-	ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+	ap = argparse.ArgumentParser(
+		description=__doc__.split('\n')[0], formatter_class=argparse.RawDescriptionHelpFormatter
+	)
+	ap.epilog = __doc__.split('\n', 2)[2]
 	ap.add_argument('file', nargs='?', help='file for the blocks before the first path line')
 	ap.add_argument('-n', '--dry-run', action='store_true', help='print the diff, write nothing')
 	ap.add_argument('-a', '--all', action='store_true', help='replace every occurrence (at least one)')
@@ -154,19 +167,26 @@ def main():
 	if not blocks:
 		sys.exit(f'subst: no blocks on stdin (expected {START} / {MID} / {END})')
 
-	texts, orig, errors, counts, notes = {}, {}, [], {}, {}
-	for path, search, replace, line in blocks:
+	texts, orig, errors, counts, notes, names = {}, {}, [], {}, {}, {}
+	for name, search, replace, line in blocks:
 		old, new = search, replace
+		# f.txt, ./f.txt and a link to it are one file: keyed by name, the last one written would drop the others' edits.
+		path = names.setdefault(os.path.realpath(name), name)
 		if path not in texts:
 			try:
 				with open(path, encoding='utf-8', newline='') as f:
 					texts[path] = orig[path] = f.read()
 			except OSError as e:
 				sys.exit(f'subst: {e}')
+			except UnicodeError:
+				sys.exit(f'subst: {path}: not UTF-8 text')
 		if not old:
 			errors.append(f'{path}: block at line {line}: empty SEARCH')
 			continue
 		text = texts[path]
+		if ambiguous(text, old, new):
+			errors.append(f'{path}: block at line {line}: SEARCH holds a {MID} line, which ends it (use a "..." range)')
+			continue
 		# Blocks written with LF still match a CRLF file.
 		if '\r\n' in text and '\r\n' not in old:
 			old, new = old.replace('\n', '\r\n'), new.replace('\n', '\r\n')
@@ -200,31 +220,42 @@ def main():
 	if errors:
 		sys.exit('\n'.join(errors) + '\nsubst: nothing written')
 
-	for path, text in texts.items():
-		if text == orig[path]:
-			continue
-		if args.dry_run:
-			sys.stdout.writelines(difflib.unified_diff(orig[path].splitlines(True), text.splitlines(True), path, path))
-			continue
-		real = os.path.realpath(path)
-		if args.backup:
-			os.makedirs(args.backup, exist_ok=True)
-			base, i = os.path.join(args.backup, os.path.basename(real)), 1
-			dest = base
-			while os.path.exists(dest):
-				dest, i = f'{base}.{i}', i + 1
-			shutil.copy2(real, dest)
-		# Temp file + rename: a crash never leaves a half-written file; the mode is kept.
-		fd, tmp = tempfile.mkstemp(dir=os.path.dirname(real), prefix='.subst-')
-		try:
+	todo, renamed = [], False
+	try:
+		for path, text in texts.items():
+			if text == orig[path]:
+				continue
+			if args.dry_run:
+				sys.stdout.writelines(
+					difflib.unified_diff(orig[path].splitlines(True), text.splitlines(True), path, path)
+				)
+				continue
+			real = os.path.realpath(path)
+			if args.backup:
+				os.makedirs(args.backup, exist_ok=True)
+				base, i = os.path.join(args.backup, os.path.basename(real)), 1
+				dest = base
+				while os.path.exists(dest):
+					dest, i = f'{base}.{i}', i + 1
+				shutil.copy2(real, dest)
+			# Temp file + rename: a crash never leaves a half-written file; the mode is kept.
+			fd, tmp = tempfile.mkstemp(dir=os.path.dirname(real), prefix='.subst-')
+			todo.append((tmp, real, path))
 			with os.fdopen(fd, 'w', encoding='utf-8', newline='') as f:
 				f.write(text)
-			os.chmod(tmp, os.stat(path).st_mode & 0o7777)
+			os.chmod(tmp, os.stat(real).st_mode & 0o7777)
+		# Renamed only once every file is written: a full disk or a closed folder changes none of them.
+		while todo:
+			tmp, real, path = todo[0]
 			os.replace(tmp, real)
-		except BaseException:
+			del todo[0]
+			renamed = True
+			print(f'{path}: {counts[path]} replacement(s)' + ''.join(f'; {x}' for x in notes.get(path, [])))
+	except OSError as e:
+		sys.exit(f'subst: {e}\nsubst: {"only the files above are" if renamed else "nothing"} written')
+	finally:
+		for tmp, _, _ in todo:
 			os.unlink(tmp)
-			raise
-		print(f'{path}: {counts[path]} replacement(s)' + ''.join(f'; {x}' for x in notes.get(path, [])))
 
 
 if __name__ == '__main__':

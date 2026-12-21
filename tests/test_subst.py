@@ -124,6 +124,52 @@ class Subst(unittest.TestCase):
 		r = self.run_subst('fix the first word\n' + block('one', '1'), self.a)
 		self.assertEqual(r.returncode, 0, r.stderr)
 
+	def test_two_spellings_are_one_file(self):
+		link = os.path.join(self.d, 'link.txt')
+		os.symlink(self.a, link)
+		r = self.run_subst(block('one', 'ONE', self.a) + block('three', 'THREE', link))
+		self.assertEqual(r.returncode, 0, r.stderr)
+		self.assertEqual(self.read(self.a), 'ONE\n\ttwo\nTHREE\n')
+		self.assertTrue(os.path.islink(link))
+
+	@unittest.skipIf(os.geteuid() == 0, 'root writes into any folder')
+	def test_a_failed_write_changes_no_file(self):
+		shut = os.path.join(self.d, 'shut')
+		os.mkdir(shut)
+		c = os.path.join(shut, 'c.txt')
+		with open(c, 'w') as f:
+			f.write('c\n')
+		os.chmod(shut, 0o555)
+		self.addCleanup(os.chmod, shut, 0o755)
+		r = self.run_subst(block('one', 'ONE', self.a) + block('c', 'C', c))
+		self.assertEqual(r.returncode, 1)
+		self.assertIn('nothing written', r.stderr)
+		self.assertEqual(self.read(self.a), 'one\n\ttwo\nthree\n')
+		self.assertEqual([n for n in os.listdir(self.d) if n.startswith('.subst-')], [])
+
+	def test_separator_line_inside_search_is_refused(self):
+		text = 'Title\n=======\nbody\n'
+		with open(self.a, 'w') as f:
+			f.write(text)
+		r = self.run_subst(block('Title\n=======\nbody', 'New', self.a))
+		self.assertEqual(r.returncode, 1, r.stdout)
+		self.assertIn('=======', r.stderr)
+		self.assertEqual(self.read(self.a), text)
+		# In REPLACE alone it is plain text.
+		r = self.run_subst(block('body', 'Next\n=======\nbody', self.a))
+		self.assertEqual(r.returncode, 0, r.stderr)
+		self.assertEqual(self.read(self.a), 'Title\n=======\nNext\n=======\nbody\n')
+
+	def test_adapted_block_keeps_a_blank_line_at_its_end(self):
+		with open(self.a, 'w') as f:
+			f.write('\tif x:\n\t\ta()\n\tb()\n')
+		r = self.run_subst(block('    if x:\n        a()', '    if x:\n        a()\n', self.a))
+		self.assertEqual(r.returncode, 0, r.stderr)
+		self.assertEqual(self.read(self.a), '\tif x:\n\t\ta()\n\n\tb()\n')
+
+	def test_help_shows_the_block_format(self):
+		self.assertIn('<<<<<<< SEARCH', self.run_subst('', '-h').stdout)
+
 
 if __name__ == '__main__':
 	unittest.main()
