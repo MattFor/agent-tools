@@ -8,7 +8,9 @@
 	on -l                              list hosts
 
 DEST works as with cp: with one SRC it is the new name unless it is a folder or ends in /; with several SRCs it is
-a folder, made if missing. -t and -d may also come before HOST.
+a folder, made if missing. A SRC that is a link to a file is copied as that file (get: links inside a folder asked for
+in the same call are followed too). put onto a link writes to the file it points at. The file's mode comes along.
+-t and -d may also come before HOST. After -t SECS on stops waiting (exit 124); CMD may go on on the host.
 
 -d imports DISPLAY, DBUS_SESSION_BUS_ADDRESS, XAUTHORITY and XDG_RUNTIME_DIR from the host's desktop session first.
 A host that is this machine runs locally. On another host ~/.local/bin comes first on PATH, so tools linked there are
@@ -23,6 +25,7 @@ argument; it is run by sh, so $(...) is resolved at call time. A name equal to `
 
 import hashlib
 import os
+import re
 import shlex
 import shutil
 import socket
@@ -92,48 +95,76 @@ def remote_path(p):
 def run(h, cmd, timeout, stdin=None, capture=False):
 	try:
 		return subprocess.run(
-			argv(h, cmd), stdin=stdin, capture_output=capture, text=capture, timeout=timeout, check=False
+			argv(h, cmd),
+			stdin=stdin,
+			capture_output=capture,
+			errors='replace' if capture else None,  # text, but a command may print any bytes
+			timeout=timeout,
+			check=False,
 		)
 	except subprocess.TimeoutExpired:
 		print(f'on: {h["name"]}: timed out after {timeout}s', file=sys.stderr)
 		return subprocess.CompletedProcess([], 124, '', '')
 
 
+def deref(n, link):
+	"""tar options that send the file a link points at, as a file also when it is sent twice (Android has no hard links)."""
+	return ['-h', '--hard-dereference'][: min(n, 2)] if link else []
+
+
 def put(h, srcs, dest, timeout):
 	missing = [s for s in srcs if not os.path.exists(s)]
 	if missing:
 		sys.exit(f'on: not found: {" ".join(missing)}')
-	tar = ['tar', '-cf', '-']
+	files = [s for s in srcs if os.path.isfile(s)]
+	if 0 < len(files) < len(srcs):
+		# Folders go apart: tar -h, which a file that is a link needs, would follow the links inside them too.
+		into = dest.rstrip('/') + '/'
+		folders = [s for s in srcs if s not in files]
+		return put(h, files, into, timeout) or put(h, folders, into, timeout)
+	# As cp: a link given as SRC stands for its file.
+	tar = ['tar', '-c', *deref(len(srcs), any(map(os.path.islink, files))), '-f', '-']
 	for s in map(os.path.abspath, srcs):
-		tar += ['-C', os.path.dirname(s), os.path.basename(s)]
+		# "./": tar would read a file named --checkpoint-action=exec=CMD as an option, and run CMD.
+		tar += ['-C', os.path.dirname(s), './' + os.path.basename(s)]
 	names = ' '.join(shlex.quote(os.path.basename(os.path.abspath(s))) for s in srcs)
 	d = remote_path(dest.rstrip('/') or '/')
-	# Files get a sha256 to compare with the local one; folders a file count.
-	report = 'for f in {}; do if [ -d "$f" ]; then echo "$f/ $(find "$f" -type f | wc -l) files"; else sha256sum "$f"; fi; done'
-	into = f'mkdir -p {d} && tar -xf - -C {d} && cd {d} && ' + report.format(names)
-	cmd = into
-	if len(srcs) == 1 and not dest.endswith('/'):
-		# As cp: one SRC onto a path that is not a folder takes that name. Unpacked beside it, then renamed.
-		name = shlex.quote(os.path.basename(os.path.abspath(srcs[0])))
-		rename = (
-			f'p=$(dirname {d}) && mkdir -p "$p" && t=$(mktemp -d "$p/.on.XXXXXX") && tar -xf - -C "$t" && '
-			f'mv "$t"/{name} {d} && rmdir "$t" && cd "$p" && f=$(basename {d}) && ' + report.format('"$f"')
+	rename = len(srcs) == 1 and not dest.endswith('/')
+	unpack = 't=$(mktemp -d "$d/.on.XXXXXX") && trap \'rm -rf "$t"\' EXIT && tar -xf - -C "$t"'
+	if files:
+		# Unpacked in DEST, then renamed, so no file is ever half written. As cp: a link there keeps pointing at its
+		# file, which gets the content. One sha256 per file, to compare with the local one.
+		split = 'if [ ! -d "$d" ]; then n=$(basename "$d"); d=$(dirname "$d"); fi; ' if rename else ''
+		cmd = (
+			f'd={d}; n=; e=0; {split}mkdir -p "$d" && {unpack} || exit; for f in {names}; do '
+			'q=$d/${n:-$f}; [ ! -L "$q" ] || q=$(readlink -f "$q"); '
+			'if [ -d "$q" ]; then echo "on: $q is a folder" >&2; e=1; '
+			'elif mv -f "$t/$f" "$q" && s=$(sha256sum < "$q"); then printf "%s  %s\\n" "${s%% *}" "${n:-$f}"; '
+			'else e=1; fi; done; exit $e'
 		)
-		cmd = f'if [ -d {d} ]; then {into}; else {rename}; fi'
+	else:
+		count = 'for f in {}; do echo "$f/ $(find "./$f" -type f | wc -l) files"; done'
+		cmd = f'mkdir -p {d} && tar -xf - -C {d} && cd {d} && ' + count.format(names)
+		if rename:
+			# As cp: one folder onto a path that does not exist takes that name.
+			cmd = (
+				f'if [ -d {d} ]; then {cmd}; else q={d}; d=$(dirname "$q"); mkdir -p "$d" && {unpack} && '
+				f'mv "$t"/{names} "$q" && cd "$d" && f=$(basename "$q") && ' + count.format('"$f"') + '; fi'
+			)
 	with subprocess.Popen(tar, stdout=subprocess.PIPE) as t:
 		r = run(h, cmd, timeout, stdin=t.stdout, capture=True)
 	sys.stderr.write(r.stderr or '')
+	differs = False
 	for line in (r.stdout or '').splitlines():
-		parts = line.split()
-		if len(parts) == 2 and len(parts[0]) == 64:
-			local = next((s for s in srcs if os.path.basename(os.path.abspath(s)) == parts[1]), None)
-			local = local or (srcs[0] if len(srcs) == 1 else None)
-			with open(local or os.devnull, 'rb') as f:
-				ok = local and hashlib.sha256(f.read()).hexdigest() == parts[0]
-			print(f'{parts[1]}  {parts[0][:16]}  {"same as local" if ok else "DIFFERS FROM LOCAL"}')
+		if m := re.fullmatch(r'([0-9a-f]{64})  (.+)', line):
+			local = next((s for s in files if os.path.basename(os.path.abspath(s)) == m[2]), files[0])
+			with open(local, 'rb') as f:
+				ok = hashlib.file_digest(f, 'sha256').hexdigest() == m[1]
+			differs |= not ok
+			print(f'{m[2]}  {m[1][:16]}  {"same as local" if ok else "DIFFERS FROM LOCAL"}')
 		else:
 			print(line)
-	return r.returncode or t.returncode
+	return r.returncode or t.returncode or int(differs)
 
 
 def remote_dir(s):
@@ -152,13 +183,16 @@ def get(h, srcs, dest, timeout):
 	else:
 		os.makedirs(dest, exist_ok=True)
 		into = dest
-	parts = ' '.join(f'-C {remote_dir(s)} {shlex.quote(os.path.basename(s.rstrip("/")))}' for s in srcs)
-	# Only the members asked for: the far side builds the archive and could add others.
-	names = [os.path.basename(s.rstrip('/')) for s in srcs]
+	# Only the members asked for: the far side builds the archive and could add others. "./" as in put.
+	names = ['./' + os.path.basename(s.rstrip('/')) for s in srcs]
+	parts = ' '.join(f'-C {remote_dir(s)} {shlex.quote(n)}' for s, n in zip(srcs, names, strict=True))
+	paths = [remote_path(s.rstrip('/') or '/') for s in srcs]
+	link = ' || '.join(f'{{ [ -L {p} ] && [ -f {p} ]; }}' for p in paths)
+	send = f'set --; if {link}; then set -- {" ".join(deref(len(srcs), True))}; fi; tar -c "$@" -f - {parts}'
 	try:
 		with subprocess.Popen(['tar', '-xvf', '-', '-C', into, '--', *names], stdin=subprocess.PIPE) as t:
 			try:
-				p = subprocess.run(argv(h, f'tar -cf - {parts}'), stdout=t.stdin, timeout=timeout, check=False)
+				p = subprocess.run(argv(h, send), stdout=t.stdin, timeout=timeout, check=False)
 			except subprocess.TimeoutExpired:
 				print(f'on: {h["name"]}: timed out after {timeout}s', file=sys.stderr)
 				return 124
@@ -166,7 +200,7 @@ def get(h, srcs, dest, timeout):
 				t.stdin.close()
 		code = p.returncode or t.returncode
 		if rename and not code:
-			os.replace(os.path.join(into, names[0]), dest)
+			shutil.move(os.path.join(into, names[0]), os.path.realpath(dest))  # a link can lead to another disk
 		return code
 	finally:
 		if rename:
@@ -224,6 +258,8 @@ def main():
 		nonlocal timeout, desktop
 		while args and args[0] in ('-t', '-d'):
 			if args[0] == '-t' and len(args) > 1:
+				if not re.fullmatch(r'\d+(\.\d+)?|\.\d+', args[1]):
+					sys.exit(f'on: -t takes seconds, got {args[1]!r}')
 				timeout, args = float(args[1]), args[2:]
 			elif args[0] == '-d':
 				desktop, args = True, args[1:]
