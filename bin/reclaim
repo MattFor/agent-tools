@@ -4,10 +4,11 @@
 	reclaim [PATH...] [--min 50M] [--older DAYS] [-n 40] [--json]
 
 PATH defaults to $HOME. Lists what regenerates or is disposable, biggest first: Rust target/ dirs, node_modules,
-Python venvs and caches, build/dist/.next/.gradle/.parcel-cache beside a project file, ~/.cache subdirs and other tool
-caches, the trash, core dumps, and big old files in ~/downloads. One row per item: size, age (of the newest file inside),
-kind, path, the command that frees it; then a total. Symlinks are never followed, each PATH stays on its filesystem, and
-sizes are disk blocks with hard links counted once.
+Python venvs and caches, build/dist/.next/.gradle/.parcel-cache beside a project file (not when git tracks files in
+it: then it is source), ~/.cache subdirs and other tool caches, the trash, core dumps, and big old files in
+~/downloads. One row per item: size, age (of the newest file inside), kind, path, the command that frees it; then a
+total. Symlinks are never followed, each PATH stays on its filesystem, and sizes are disk blocks with hard links
+counted once.
 --min is the smallest size shown (K, M, G, T suffixes), --older the age in days a download needs (30), -n the number of
 rows (40). --json prints a list of objects (path, size in bytes, age_days, kind, hint) instead of rows.
 """
@@ -18,6 +19,7 @@ import os
 import re
 import shutil
 import stat
+import subprocess
 import time
 
 HOME = os.path.expanduser('~')
@@ -30,6 +32,7 @@ CACHES = {
 	os.path.join(HOME, '.local', 'share', 'Trash'): ('trash', 'gio trash --empty'),
 	os.path.join(CACHE_HOME, 'uv'): ('cache', 'uv cache clean'),
 	os.path.join(CACHE_HOME, 'pip'): ('cache', 'pip cache purge'),
+	os.path.join(CACHE_HOME, 'ms-playwright'): ('browsers', 'npx playwright uninstall --all; webshot uses them'),
 }
 CACHE_DIRS = {
 	'__pycache__': 'pycache',
@@ -59,6 +62,15 @@ CORE = re.compile(r'core(\.\d+)?')
 OTHERS = ('docker system df', 'podman system df', 'journalctl --disk-usage', 'flatpak uninstall --unused')
 
 
+def tracked(path):
+	"""True when git tracks files in this folder."""
+	cmd = ['git', '-c', 'core.fsmonitor=false', '-C', os.path.dirname(path), 'ls-files', '-z', '--']
+	try:
+		return bool(subprocess.run([*cmd, os.path.basename(path)], capture_output=True, check=False).stdout)
+	except OSError:
+		return False
+
+
 def classify(e, siblings):
 	"""(kind, hint) when the directory entry is reclaimable, else None."""
 	if e.path in CACHES:
@@ -73,7 +85,7 @@ def classify(e, siblings):
 		return 'node-modules', 'rm -rf; reinstall with the package manager'
 	if e.name in CACHE_DIRS:
 		return CACHE_DIRS[e.name], 'rm -rf'
-	if e.name in BUILD_DIRS and PROJECT_FILES & siblings:
+	if e.name in BUILD_DIRS and PROJECT_FILES & siblings and not tracked(e.path):
 		return e.name.lstrip('.'), 'rm -rf'
 	return None
 

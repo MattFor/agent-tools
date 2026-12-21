@@ -77,6 +77,16 @@ class Reclaim(unittest.TestCase):
 			},
 		)
 
+	@unittest.skipUnless(shutil.which('git'), 'needs git')
+	def test_a_tracked_build_folder_is_source(self):
+		blob(self.p('src/build/make.js'), 100 * K)
+		blob(self.p('src/dist/out.js'), 100 * K)
+		open(self.p('src/package.json'), 'w').close()
+		for cmd in (['init', '-q'], ['add', 'build']):
+			subprocess.run(['git', '-C', self.p('src'), *cmd], check=True)
+		paths = [os.path.relpath(i['path'], self.d) for i in self.items(self.p('src'), '--min', '1K')]
+		self.assertEqual(paths, ['src/dist'])
+
 	def test_sizes_sorted_hard_links_once_and_symlinks_ignored(self):
 		items = self.items(self.d, '--min', '1K')
 		sizes = [i['size'] for i in items]
