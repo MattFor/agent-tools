@@ -1,8 +1,10 @@
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 BIN = os.path.join(os.path.dirname(__file__), '..', 'bin', 'mdfmt')
@@ -115,6 +117,47 @@ class Mdfmt(unittest.TestCase):
 	def test_idempotent_and_keeps_layout(self):
 		for text in (TABLE_OUT, BLOCKS_OUT, KEEP):
 			self.assertEqual(self.run_mdfmt(stdin=text).stdout, text)
+
+	def test_leaves_alone_what_is_not_a_table_list_or_paragraph(self):
+		fence = '- a\n   - sub\n\n     ```python\n     def a():\n\n\n     x = 1 | 2\n     --|--\n     ```\n'
+		kept = (
+			fence,
+			'$$\na = b\n- c\n\n\n| x |\n$$\n',
+			'<!-- a\n# b\n- c\n-->\n',
+			'<pre>\n# a\n\n\n- b\n</pre>\n',
+			'Born in\n2024. That year\n',
+			'Title\n-\n',
+			'> # Title\nplain\n',
+			'> ```\n> x\n> ```\ntext\n',
+			'\ufeff---\ntags:\n- a\n# note\n---\n',
+			'    a | b\n    --|--\n',
+			'```x``` inline\nnext\n\n- a\n',
+		)
+		for text in kept:
+			self.assertEqual(self.run_mdfmt(stdin=text).stdout, text)
+		text = '| a | b |\n|---|---|\n| 1 | 2 |\n## Next | part\n'
+		self.assertEqual(self.run_mdfmt(stdin=text).stdout, text.replace('\n##', '\n\n##'))
+		self.assertEqual(self.run_mdfmt(stdin='Text\n- a\n1. b\n').stdout, 'Text\n\n- a\n\n1. b\n')
+
+	def test_a_long_line_of_spaces_is_quick(self):
+		start = time.monotonic()
+		self.run_mdfmt(stdin='a | b\n' + ' ' * 80_000 + 'x\n')
+		self.assertLess(time.monotonic() - start, 5)
+
+	def test_keeps_line_ends_mode_and_link(self):
+		d = tempfile.mkdtemp()
+		self.addCleanup(shutil.rmtree, d)
+		path, link = os.path.join(d, 'a.md'), os.path.join(d, 'link.md')
+		with open(path, 'wb') as f:
+			f.write(b'# T\r\ntext\r\nat 10%\r50%\r\n')
+		os.chmod(path, 0o640)
+		os.symlink('a.md', link)
+		self.assertEqual(self.run_mdfmt(link).returncode, 0)
+		with open(path, 'rb') as f:
+			self.assertEqual(f.read(), b'# T\r\n\r\ntext\r\nat 10%\r50%\r\n')
+		self.assertEqual(os.stat(path).st_mode & 0o777, 0o640)
+		self.assertTrue(os.path.islink(link))
+		self.assertEqual(sorted(os.listdir(d)), ['a.md', 'link.md'])
 
 	def test_check_and_in_place(self):
 		fd, path = tempfile.mkstemp(suffix='.md')

@@ -9,8 +9,9 @@
 
 Tables get padded columns and a delimiter row of dashes across each whole cell (|-----|:---:|----:|), with
 the cells aligned as the delimiter says. Headings, tables, lists and block quotes get one blank line around
-them, runs of blank lines become one, and `>quote` becomes `> quote`. Fenced code and YAML front matter are left
-alone. Paragraphs are never wrapped or joined.
+them, runs of blank lines become one, and `>quote` becomes `> quote`. Fenced code, YAML front matter, $$ math, HTML
+comments, <pre>, <script> and <style> are left alone, and so are line ends (CRLF or LF). Paragraphs are never
+wrapped or joined.
 """
 
 import argparse
@@ -19,15 +20,25 @@ import json
 import os
 import re
 import sys
+import tempfile
 import unicodedata
 
-FENCE = re.compile(r'^ {0,3}(`{3,}|~{3,})')
+# Any indent: in a nested list a fence sits deeper than 3 spaces. A line with more backticks after it is inline code.
+FENCE = re.compile(r'^\s*(`{3,}(?=[^`]*$)|~{3,})')
 HEADING = re.compile(r'^ {0,3}#{1,6}(\s|$)')
 LIST = re.compile(r'^ {0,3}([-+*]|\d{1,9}[.)])(\s|$)')
 QUOTE = re.compile(r'^ {0,3}>')
-DELIM = re.compile(r'^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$')
+DELIM = re.compile(r'\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?')  # of a stripped line: \s* twice in a row backtracks
 PIPE = re.compile(r'(?<!\\)\|')
 THEMATIC = re.compile(r'^ {0,3}([-*_])(\s*\1){2,}\s*$')
+RAW = (  # (start, end) of a block that is not Markdown inside
+	(re.compile(r'^\s*\$\$(?!.*\$\$)'), re.compile(r'\$\$\s*$')),
+	(re.compile(r'^\s*<!--(?!.*-->)'), re.compile(r'-->')),
+	*(
+		(re.compile(rf'^\s*<{t}\b(?!.*</{t}>)', re.IGNORECASE), re.compile(rf'</{t}>', re.IGNORECASE))
+		for t in ('pre', 'script', 'style')
+	),
+)
 
 
 def width(s):
@@ -81,10 +92,21 @@ def table(rows, indent):
 	return [row(grid[0]), indent + '|' + '|'.join(dash(i) for i in range(n)) + '|', *(row(r) for r in grid[1:])]
 
 
+STARTS = (FENCE, HEADING, LIST, QUOTE, THEMATIC)
+
+
+def raw_end(lines, i):
+	"""Last line of the raw block that starts at lines[i]; None when none starts there or it never ends."""
+	for start, end in RAW:
+		if start.match(lines[i]):
+			return next((j for j in range(i + 1, len(lines)) if end.search(lines[j])), None)
+	return None
+
+
 def blocks(lines):
-	"""Yield (kind, lines): kind is front, code, table, heading, quote, list, blank or text."""
+	"""Yield (kind, lines): kind is front, code, raw, table, heading, quote, list, blank or text."""
 	i = 0
-	if lines and lines[0].strip() == '---':
+	if lines and lines[0].lstrip('\ufeff').strip() == '---':
 		end = next((j for j in range(1, len(lines)) if lines[j].strip() in ('---', '...')), None)
 		if end is not None:
 			yield 'front', lines[: end + 1]
@@ -94,10 +116,13 @@ def blocks(lines):
 		m = FENCE.match(line)
 		if m:
 			mark, j = m.group(1), i + 1
-			while j < len(lines) and not re.match(rf'^ {{0,3}}{mark[0]}{{{len(mark)},}}\s*$', lines[j]):
+			while j < len(lines) and not re.match(rf'^\s*{mark[0]}{{{len(mark)},}}\s*$', lines[j]):
 				j += 1
 			yield 'code', lines[i : j + 1]
 			i = j + 1
+		elif (end := raw_end(lines, i)) is not None:
+			yield 'raw', lines[i : end + 1]
+			i = end + 1
 		elif not line.strip():
 			yield 'blank', [line]
 			i += 1
@@ -107,12 +132,12 @@ def blocks(lines):
 		elif (
 			'|' in line
 			and i + 1 < len(lines)
-			and DELIM.match(lines[i + 1])
-			and '-' in lines[i + 1]
+			and DELIM.fullmatch(lines[i + 1].strip())
 			and len(cells(line)) == len(cells(lines[i + 1]))
 		):
 			j = i + 2
-			while j < len(lines) and lines[j].strip() and PIPE.search(lines[j]) and not FENCE.match(lines[j]):
+			# The next block ends the table, also without a blank line and with a pipe in it.
+			while j < len(lines) and PIPE.search(lines[j]) and not any(r.match(lines[j]) for r in STARTS):
 				j += 1
 			yield 'table', lines[i:j]
 			i = j
@@ -135,12 +160,8 @@ def fmt(text):
 	trailing = lines[-1] == ''
 	if trailing:
 		lines.pop()
-	out, prev, blank, marks = (
-		[],
-		None,
-		False,
-		{},
-	)  # prev: kind of the last non-blank block; marks: list marker per indent
+	# prev: kind of the last non-blank block; marks: list marker per indent; lazy: the quote above ends in a paragraph
+	out, prev, blank, marks, lazy = [], None, False, {}, False
 
 	for block_kind, block in blocks(lines):
 		kind, chunk = block_kind, block
@@ -149,9 +170,15 @@ def fmt(text):
 			continue
 		# text right after a list item, or indented text after a blank, belongs to that item
 		indented = chunk[0].startswith((' ', '\t'))
-		if prev == 'list' and ((kind == 'text' and not blank) or (kind in ('text', 'code') and indented)):
+		if kind == 'list' and prev == 'text' and not blank and not re.match(r'\s*([-+*]|1[.)])\s+\S', chunk[0]):
+			kind = 'text'  # only a bullet or 1. with text ends a paragraph: "in\n2024. That year", "Title\n-"
+		elif kind == 'table' and prev != 'list' and re.match(r' {4}|\t', chunk[0]):
+			kind = 'raw'  # indented code
+		if prev == 'list' and (
+			(kind in ('text', 'raw') and not blank) or (kind in ('text', 'code', 'raw') and indented)
+		):
 			kind = 'list'
-		elif kind == 'text' and prev == 'quote' and not blank:
+		elif kind == 'text' and prev == 'quote' and not blank and lazy:
 			kind, chunk = 'quote', ['> ' + chunk[0].lstrip()]  # lazy continuation of the quote above
 		mark = LIST.match(chunk[0]) if kind == 'list' else None
 		if mark:
@@ -173,6 +200,8 @@ def fmt(text):
 			chunk = table(chunk, re.match(r'\s*', chunk[0]).group(0))
 		elif kind == 'quote':
 			chunk = [re.sub(r'^( {0,3}>)(?=[^\s>])', r'\1 ', q) for q in chunk]
+			inner = re.sub(r'^[\s>]*>', '', chunk[-1])
+			lazy = bool(inner.strip()) and not any(r.match(inner) for r in (FENCE, HEADING, THEMATIC))
 		elif kind == 'heading':
 			chunk = [chunk[0].rstrip()]
 		out.extend(chunk)
@@ -224,7 +253,8 @@ def run_hook(agent):
 	except ValueError:
 		event = {}
 	for path in hook_paths(event) if isinstance(event, dict) else ():
-		format_file(path, check=False, quiet=True)
+		with contextlib.suppress(OSError):  # gone again or read-only: the next file still gets its turn
+			format_file(path, check=False, quiet=True)
 	if agent == 'antigravity':
 		print('{}')
 	return 0
@@ -232,18 +262,28 @@ def run_hook(agent):
 
 def format_file(path, check, quiet=False):
 	try:
-		with open(path, encoding='utf-8') as f:
+		with open(path, encoding='utf-8', newline='') as f:
 			old = f.read()
 	except UnicodeDecodeError:  # an encrypted or binary file with a .md name
 		if not quiet:
 			print(f'mdfmt: {path}: not UTF-8 text, skipped', file=sys.stderr)
 		return False
-	new = fmt(old)
+	eol = '\r\n' if old.count('\r\n') * 2 > old.count('\n') else '\n'
+	new = fmt(old.replace('\r\n', '\n')).replace('\n', eol)
 	if new == old:
 		return False
 	if not check:
-		with open(path, 'w', encoding='utf-8') as f:
-			f.write(new)
+		# Temp file + rename: a hook killed at its timeout never leaves half a file.
+		real = os.path.realpath(path)
+		fd, tmp = tempfile.mkstemp(dir=os.path.dirname(real), prefix='.mdfmt-')
+		try:
+			with os.fdopen(fd, 'w', encoding='utf-8', newline='') as f:
+				f.write(new)
+			os.chmod(tmp, os.stat(real).st_mode & 0o7777)
+			os.replace(tmp, real)
+		except BaseException:
+			os.unlink(tmp)
+			raise
 	if not quiet:
 		print(path)
 	return True
