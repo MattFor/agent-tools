@@ -1,4 +1,5 @@
 import os
+import runpy
 import socket
 import subprocess
 import sys
@@ -82,6 +83,10 @@ class Waitfor(unittest.TestCase):
 		r = self.run_waitfor('-t', '5', '-i', '0.1', 'log', p, '^ERROR')
 		self.assertEqual(r.returncode, 0, r.stderr)
 		self.assertIn('ERROR boom', r.stdout)
+
+	def test_pause_grows_with_the_wait(self):
+		pause = runpy.run_path(BIN)['pause']
+		self.assertEqual([pause(s) for s in (0, 10, 60, 200, 7200)], [0.5, 0.5, 3, 10, 10])
 
 	def test_timeout(self):
 		r = self.run_waitfor('-t', '0.5', 'file', os.path.join(self.d, 'never'))

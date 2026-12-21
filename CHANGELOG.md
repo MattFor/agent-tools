@@ -11,6 +11,7 @@
 - `gh-dependabot` no longer takes a user account named `dependabot` or `renovate` for the bot, and merges only the commit whose checks it read. Other names in `--bots` still match user accounts.
 - `claude-usage` accepts a `CLAUDE_USAGE_URL` on this machine only.
 - `xlab input --when-idle` needs at least 10 seconds on a real desktop.
+- `waitfor` checks less often in a long wait: every 0.5 seconds at first, every 10 seconds after 200 seconds. `-i` still sets a fixed pause.
 
 ### Fixed
 

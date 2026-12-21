@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """waitfor: wait until something is ready, instead of a hand-written sleep loop.
 
-	waitfor [-t 60] [-i 0.5] http URL [CODE]      until URL answers (any status, or exactly CODE; no redirects)
+	waitfor [-t 60] [-i SECS] http URL [CODE]     until URL answers (any status, or exactly CODE; no redirects)
 	waitfor ... port [HOST:]N                      until a TCP connect succeeds (default host 127.0.0.1)
 	waitfor ... proc PATTERN                       until a process whose command line matches the regex exists
 	waitfor ... gone PID|PATTERN                   until it no longer exists
@@ -14,9 +14,9 @@
 	        ci ... --run ID                        that one run;  --fail-fast: stop at the first failed job
 	waitfor ... -- CMD...                          until CMD exits 0; one argument is a shell string: -- 'ls DIR | grep -q .'
 
--t is the timeout in seconds, -i the pause between checks, -q drops the success line. Exit 0 when met (one line:
-what, after how long), 124 on timeout (one line: the last state seen), 1 when a ci run did not succeed, 2 on
-usage/setup errors. proc/gone never match waitfor itself or the shells that started it; gone warns when its
+-t is the timeout in seconds, -q drops the success line, -i the pause between checks. Without -i the pause is 0.5 s
+and grows with the wait, up to 10 s after 200 s. Exit 0 when met (one line: what, after how long), 124 on timeout
+(one line: the last state seen), 1 when a ci run did not succeed, 2 on usage/setup errors. proc/gone never match waitfor itself or the shells that started it; gone warns when its
 pattern looks like a Claude Code task id, which is not a process. ci needs gh; it defaults to -t 1800 -i 10.
 """
 
@@ -49,7 +49,12 @@ def visible(s):
 	return CONTROL.sub(lambda m: chr(0x2400 + ord(m[0])) if m[0] < ' ' else '␡' if m[0] == '\x7f' else '?', s)
 
 
-def poll(check, timeout, interval):
+def pause(took):
+	"""Seconds to the next check: a check can be an ssh login, so a long wait must not repeat it twice a second."""
+	return min(max(took / 20, 0.5), 10)
+
+
+def poll(check, timeout, interval=None):
 	"""Call check(seconds left) until it returns (True, msg); print msg, or exit 124 with the last msg."""
 	start = time.monotonic()
 	while True:
@@ -62,7 +67,7 @@ def poll(check, timeout, interval):
 		if took >= timeout:
 			print(visible(f'waitfor: timed out after {timeout:g}s: {msg}'), file=sys.stderr)
 			sys.exit(124)
-		time.sleep(min(interval, timeout - took))
+		time.sleep(min(pause(took) if interval is None else interval, timeout - took))
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -318,7 +323,7 @@ def main():
 		argv = argv[: argv.index('--')]
 	common = argparse.ArgumentParser(add_help=False)
 	common.add_argument('-t', '--timeout', dest='t', type=float, default=argparse.SUPPRESS, help='seconds (60)')
-	common.add_argument('-i', '--interval', dest='i', type=float, default=argparse.SUPPRESS, help='seconds (0.5)')
+	common.add_argument('-i', '--interval', dest='i', type=float, default=argparse.SUPPRESS, help='seconds (0.5 to 10)')
 	common.add_argument('-q', '--quiet', action='store_true', default=argparse.SUPPRESS, help='no success line')
 	ap = argparse.ArgumentParser(
 		description=(__doc__ or '').split('\n')[0],
@@ -363,7 +368,7 @@ def main():
 		check = make()
 	except (re.error, ValueError) as e:
 		die(f'bad argument: {e}')
-	poll(check, getattr(a, 't', 60), getattr(a, 'i', 0.5))
+	poll(check, getattr(a, 't', 60), getattr(a, 'i', None))
 
 
 if __name__ == '__main__':
