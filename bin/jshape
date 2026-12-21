@@ -100,9 +100,9 @@ def load(text):
 
 def main():
 	ap = argparse.ArgumentParser(
-		description=__doc__.split('\n')[0], formatter_class=argparse.RawDescriptionHelpFormatter
+		description=(__doc__ or '').split('\n')[0], formatter_class=argparse.RawDescriptionHelpFormatter
 	)
-	ap.epilog = __doc__.split('\n', 2)[2]
+	ap.epilog = (__doc__ or '').split('\n', 2)[2]
 	ap.add_argument('file', nargs='?', default='-')
 	ap.add_argument('-d', '--depth', type=int, default=4)
 	ap.add_argument('-n', type=int, default=3)

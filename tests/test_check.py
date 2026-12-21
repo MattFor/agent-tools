@@ -1,3 +1,4 @@
+import json
 import os
 import shutil
 import subprocess
@@ -178,6 +179,17 @@ class Check(unittest.TestCase):
 		r = self.run_check(self.repo('empty', {}))
 		self.assertEqual(r.returncode, 0)
 		self.assertIn('nothing to check', r.stdout)
+
+	def test_type_check_reads_every_script(self):
+		root = os.path.join(os.path.dirname(BIN), '..')
+		with open(os.path.join(root, 'pyrightconfig.json')) as f:
+			include = json.load(f)['include']
+		for name in sorted(os.listdir(os.path.join(root, 'bin'))):
+			path = os.path.join(root, 'bin', name)
+			if os.path.isfile(path):
+				with open(path, 'rb') as f:
+					if b'python3' in f.readline():
+						self.assertIn(f'bin/{name}', include)
 
 
 if __name__ == '__main__':

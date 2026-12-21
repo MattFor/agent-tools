@@ -180,10 +180,11 @@ def scan(roots, min_size, older, now):
 def human(n):
 	if n < 1024:
 		return f'{n}B'
-	for unit in 'KMGT':
+	for unit in 'KMG':
 		n /= 1024
-		if n < 1024 or unit == 'T':
+		if n < 1024:
 			return f'{n:.1f}{unit}'
+	return f'{n / 1024:.1f}T'
 
 
 def tilde(path):
@@ -199,9 +200,9 @@ def size_arg(text):
 
 def main():
 	ap = argparse.ArgumentParser(
-		description=__doc__.split('\n')[0], formatter_class=argparse.RawDescriptionHelpFormatter
+		description=(__doc__ or '').split('\n')[0], formatter_class=argparse.RawDescriptionHelpFormatter
 	)
-	ap.epilog = __doc__.split('\n', 2)[2]
+	ap.epilog = (__doc__ or '').split('\n', 2)[2]
 	ap.add_argument('paths', nargs='*', metavar='PATH', help='default: $HOME')
 	ap.add_argument('--min', type=size_arg, default=50 * 1024**2, metavar='SIZE', help='smallest item shown (50M)')
 	ap.add_argument('--older', type=float, default=30, metavar='DAYS', help='age a download needs (30)')

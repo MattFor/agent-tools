@@ -89,7 +89,8 @@ def ambiguous(text, old, new):
 	)
 
 
-INDENT = re.compile(r'[ \t]*')
+def indent(s):
+	return s[: len(s) - len(s.lstrip(' \t'))]
 
 
 def adapt(text, old, new):
@@ -100,9 +101,7 @@ def adapt(text, old, new):
 	if len(hits) != 1 or not any(key):
 		return None
 	n = hits[0]
-	pairs = [
-		(INDENT.match(w).group(), INDENT.match(h).group()) for w, h in zip(want, have[n:], strict=False) if w.strip()
-	]
+	pairs = [(indent(w), indent(h)) for w, h in zip(want, have[n:], strict=False) if w.strip()]
 	s0, f0 = pairs[0]
 	prefix = f0[: len(f0) - len(s0)] if f0.endswith(s0) else None
 	if prefix is not None and all(f == prefix + s for s, f in pairs):
@@ -136,10 +135,7 @@ def adapt(text, old, new):
 			return None
 	cr = '\r' if have[n].endswith('\r') else ''
 	rep = [] if not new else new.removesuffix('\n').split('\n')
-	rep = [
-		(conv(INDENT.match(r).group()) + r[len(INDENT.match(r).group()) :] if r.strip() else r).rstrip('\r') + cr
-		for r in rep
-	]
+	rep = [(conv(indent(r)) + r.lstrip(' \t') if r.strip() else r).rstrip('\r') + cr for r in rep]
 	return '\n'.join(have[:n] + rep + have[n + len(want) :]), f'indentation adapted ({note}) at line {n + 1}'
 
 
@@ -155,9 +151,9 @@ def span(text, head, tail):
 
 def main():
 	ap = argparse.ArgumentParser(
-		description=__doc__.split('\n')[0], formatter_class=argparse.RawDescriptionHelpFormatter
+		description=(__doc__ or '').split('\n')[0], formatter_class=argparse.RawDescriptionHelpFormatter
 	)
-	ap.epilog = __doc__.split('\n', 2)[2]
+	ap.epilog = (__doc__ or '').split('\n', 2)[2]
 	ap.add_argument('file', nargs='?', help='file for the blocks before the first path line')
 	ap.add_argument('-n', '--dry-run', action='store_true', help='print the diff, write nothing')
 	ap.add_argument('-a', '--all', action='store_true', help='replace every occurrence (at least one)')

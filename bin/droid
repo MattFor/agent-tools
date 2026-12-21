@@ -50,6 +50,7 @@ import tarfile
 import tempfile
 import time
 import types
+from typing import NoReturn
 
 RUN = types.SimpleNamespace(adb=None, started=False)  # the adb to run; this run started its server
 WIRELESS = re.compile(r'adb-(.+)-\w+\._adb-tls-connect\._tcp')
@@ -64,7 +65,7 @@ CRASH_TAGS = ('AndroidRuntime', 'DEBUG')
 CONTROL = re.compile(r'[\x00-\x08\x0b-\x1f\x7f-\x9f]')
 
 
-def die(msg, code=1):
+def die(msg, code=1) -> NoReturn:
 	print(f'droid: {msg}', file=sys.stderr)
 	sys.exit(code)
 
@@ -110,8 +111,8 @@ def stop_server():
 
 def adb(*args, check=True, text=True, stdin=None):
 	# Device output (logcat, a file name) is not always UTF-8.
-	enc = {'encoding': 'utf-8', 'errors': 'replace'} if text else {}
-	r = subprocess.run([RUN.adb, *args], capture_output=True, check=False, stdin=stdin, **enc)
+	enc, errors = ('utf-8', 'replace') if text else (None, None)
+	r = subprocess.run([RUN.adb, *args], capture_output=True, check=False, stdin=stdin, encoding=enc, errors=errors)
 	if check and r.returncode:
 		err = r.stderr or r.stdout
 		die((err if text else err.decode(errors='replace')).strip() or f'adb {args[0]}: exit {r.returncode}')
@@ -323,9 +324,12 @@ def emu(a):
 def install(dev, a, folder=None):
 	files = sorted(os.path.join(folder, n) for n in os.listdir(folder)) if folder else a.files + a.obb
 	apks = [f for f in files if not f.endswith('.obb')]
-	obbs = [(f, OBB.fullmatch(os.path.basename(f))) for f in files if f.endswith('.obb')]
-	if bad := [f for f, m in obbs if not m]:
-		die(f'an OBB file is named main.VERSION.PACKAGE.obb or patch.VERSION.PACKAGE.obb, not {bad[0]}', 2)
+	obbs = []
+	for f in files:
+		if m := OBB.fullmatch(os.path.basename(f)):
+			obbs.append((f, m))
+		elif f.endswith('.obb'):
+			die(f'an OBB file is named main.VERSION.PACKAGE.obb or patch.VERSION.PACKAGE.obb, not {f}', 2)
 	if apks:
 		how = ['install'] if len(apks) == 1 else ['install-multiple']
 		adb(*dev, *how, '-r', '--user', str(a.user), *apks)
@@ -507,9 +511,9 @@ def via_relay(a, prefix, argv):
 
 def main():
 	ap = argparse.ArgumentParser(
-		description=__doc__.split('\n')[0], formatter_class=argparse.RawDescriptionHelpFormatter
+		description=(__doc__ or '').split('\n')[0], formatter_class=argparse.RawDescriptionHelpFormatter
 	)
-	ap.epilog = __doc__.split('\n', 2)[2]
+	ap.epilog = (__doc__ or '').split('\n', 2)[2]
 	# Before or after the command, as with adb; the command's own copies must not reset a value given before it.
 	ap.add_argument('-s', '--serial')
 	ap.add_argument('--user', type=int, default=0)

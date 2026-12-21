@@ -112,14 +112,14 @@ def line(name, pct, reset, now, width):
 
 def render(ws, now):
 	width = max((len(w[0]) for w in ws), default=0)
-	return [line(*w, now, width) for w in ws]
+	return [line(name, pct, reset, now, width) for name, pct, reset in ws]
 
 
 def main():
 	ap = argparse.ArgumentParser(
-		description=__doc__.split('\n')[0], formatter_class=argparse.RawDescriptionHelpFormatter
+		description=(__doc__ or '').split('\n')[0], formatter_class=argparse.RawDescriptionHelpFormatter
 	)
-	ap.epilog = __doc__.split('\n', 2)[2]
+	ap.epilog = (__doc__ or '').split('\n', 2)[2]
 	ap.add_argument('--json', action='store_true', help='print the raw response')
 	ap.add_argument('--fail-above', type=float, metavar='N', help='exit 1 when any window is at or above N percent')
 	ap.add_argument('--watch', type=float, metavar='SECS', help=f'repeat, printing on change (at least {MIN_WATCH})')

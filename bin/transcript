@@ -548,9 +548,9 @@ def when(s):
 
 def main():
 	ap = argparse.ArgumentParser(
-		description=__doc__.split('\n')[0], formatter_class=argparse.RawDescriptionHelpFormatter
+		description=(__doc__ or '').split('\n')[0], formatter_class=argparse.RawDescriptionHelpFormatter
 	)
-	ap.epilog = __doc__.split('\n', 2)[2]
+	ap.epilog = (__doc__ or '').split('\n', 2)[2]
 	sp = ap.add_subparsers(dest='cmd', required=True)
 	agents = ['claude', 'codex', 'copilot', 'antigravity', 'cursor', 'vibe']
 	p = sp.add_parser('sessions')

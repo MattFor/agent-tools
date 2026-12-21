@@ -71,9 +71,9 @@ def cells_arg(s):
 
 def main():
 	ap = argparse.ArgumentParser(
-		description=__doc__.split('\n')[0], formatter_class=argparse.RawDescriptionHelpFormatter
+		description=(__doc__ or '').split('\n')[0], formatter_class=argparse.RawDescriptionHelpFormatter
 	)
-	ap.epilog = __doc__.split('\n', 2)[2]
+	ap.epilog = (__doc__ or '').split('\n', 2)[2]
 	ap.add_argument('nb')
 	ap.add_argument('cells', nargs='?', type=cells_arg)
 	g = ap.add_mutually_exclusive_group()

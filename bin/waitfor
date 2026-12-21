@@ -32,9 +32,10 @@ import time
 import urllib.error
 import urllib.request
 from datetime import datetime
+from typing import NoReturn
 
 
-def die(msg):
+def die(msg) -> NoReturn:
 	print(f'waitfor: {msg}', file=sys.stderr)
 	sys.exit(2)
 
@@ -65,7 +66,7 @@ def poll(check, timeout, interval):
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
-	def redirect_request(self, *_):
+	def redirect_request(self, *_, **__):
 		return None
 
 
@@ -239,7 +240,7 @@ def job_logs(run, repo):
 def ci(a):
 	sha = a.sha or 'HEAD'
 	if a.run:
-		sha = None
+		sha = ''
 	elif a.repo and not a.sha:
 		# Another repo than the one we stand in: its newest commit on the default branch.
 		code, out, err = gh(['api', f'repos/{a.repo}/commits/HEAD', '--jq', '.sha'], None)
@@ -320,9 +321,11 @@ def main():
 	common.add_argument('-i', '--interval', dest='i', type=float, default=argparse.SUPPRESS, help='seconds (0.5)')
 	common.add_argument('-q', '--quiet', action='store_true', default=argparse.SUPPRESS, help='no success line')
 	ap = argparse.ArgumentParser(
-		description=__doc__.split('\n')[0], formatter_class=argparse.RawDescriptionHelpFormatter, parents=[common]
+		description=(__doc__ or '').split('\n')[0],
+		formatter_class=argparse.RawDescriptionHelpFormatter,
+		parents=[common],
 	)
-	ap.epilog = __doc__.split('\n', 2)[2]
+	ap.epilog = (__doc__ or '').split('\n', 2)[2]
 	sp = ap.add_subparsers(dest='kind', required=cmd is None)
 	p = sp.add_parser('http', parents=[common])
 	p.add_argument('url')

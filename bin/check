@@ -176,9 +176,9 @@ def use_venv():
 
 def main():
 	ap = argparse.ArgumentParser(
-		description=__doc__.split('\n')[0], formatter_class=argparse.RawDescriptionHelpFormatter
+		description=(__doc__ or '').split('\n')[0], formatter_class=argparse.RawDescriptionHelpFormatter
 	)
-	ap.epilog = __doc__.split('\n', 2)[2]
+	ap.epilog = (__doc__ or '').split('\n', 2)[2]
 	ap.add_argument('dir', nargs='?', metavar='DIR', help='default: git toplevel of the cwd, else the cwd')
 	ap.add_argument('--fix', action='store_true', help='run the fixing variants of formatters and linters')
 	ap.add_argument('--only', choices=('lint', 'test'), help='run only the lint or only the test steps')

@@ -191,6 +191,7 @@ def get(h, srcs, dest, timeout):
 	send = f'set --; if {link}; then set -- {" ".join(deref(len(srcs), True))}; fi; tar -c "$@" -f - {parts}'
 	try:
 		with subprocess.Popen(['tar', '-xvf', '-', '-C', into, '--', *names], stdin=subprocess.PIPE) as t:
+			assert t.stdin
 			try:
 				p = subprocess.run(argv(h, send), stdout=t.stdin, timeout=timeout, check=False)
 			except subprocess.TimeoutExpired:

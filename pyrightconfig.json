@@ -1,4 +1,23 @@
 {
+  "include": [
+    "bin/check",
+    "bin/claude-usage",
+    "bin/droid",
+    "bin/forge-diff",
+    "bin/gh-dependabot",
+    "bin/jshape",
+    "bin/mdfmt",
+    "bin/nbdump",
+    "bin/on",
+    "bin/postmortem",
+    "bin/reclaim",
+    "bin/subst",
+    "bin/transcript",
+    "bin/tui",
+    "bin/waitfor",
+    "bin/xlab",
+    "tests"
+  ],
   "pythonVersion": "3.11",
   "typeCheckingMode": "standard"
 }

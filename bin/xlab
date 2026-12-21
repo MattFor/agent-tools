@@ -36,6 +36,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import NoReturn
 
 STATE = (
 	os.path.join(os.environ['XDG_RUNTIME_DIR'], 'xlab')
@@ -63,7 +64,7 @@ SCROLL = {'up': '4', 'down': '5', 'left': '6', 'right': '7'}
 BUTTONS = {'click': ['click', '1'], 'dclick': ['click', '--repeat', '2', '1'], 'rclick': ['click', '3'], 'move': []}
 
 
-def die(msg, code=1):
+def die(msg, code=1) -> NoReturn:
 	print(f'xlab: {msg}', file=sys.stderr)
 	sys.exit(code)
 
@@ -249,7 +250,7 @@ def find(pattern, by='name', timeout=20.0):
 	wid = int(ids[0])
 	out = run('xwininfo', '-id', str(wid)).stdout
 	v = {k: int(x) for k, x in re.findall(r'^\s+([A-Za-z -]+):\s+(-?\d+)$', out, re.MULTILINE)}
-	title = re.search(r'Window id: \S+ (.*)', out).group(1)
+	title = out.partition('Window id: ')[2].split('\n')[0].partition(' ')[2]
 	title = title[1:-1] if title.startswith('"') else title
 	x, y = v['Absolute upper-left X'], v['Absolute upper-left Y']
 	return f'0x{wid:07x}', f'{v["Width"]}x{v["Height"]}{x:+d}{y:+d}', title
@@ -460,7 +461,7 @@ def main():
 			args.window, args.file = args.file
 		else:
 			args.file = args.file[0]
-	disp = (args.cmd == 'down' and args.target) or args.display or os.environ.get('DISPLAY')
+	disp = (args.cmd == 'down' and args.target) or args.display or os.environ.get('DISPLAY') or ''
 	n = display_num(disp)
 	if args.cmd == 'down':
 		stop(n)

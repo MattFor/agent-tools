@@ -36,11 +36,9 @@ jobs:
           ruff check --output-format=github .
           ruff format --check .
 
+      # pyrightconfig.json names the scripts: they have no .py, and a folder is searched for .py files only.
       - name: Basedpyright
-        run: |
-          mkdir .pycheck
-          for f in bin/*; do [ "$f" = bin/webshot ] || cp "$f" ".pycheck/${f#bin/}.py"; done
-          basedpyright --warnings .pycheck tests
+        run: basedpyright --warnings
 
       - name: Shell
         run: |

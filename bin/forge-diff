@@ -158,9 +158,9 @@ def compare(repo, a):
 
 def main():
 	ap = argparse.ArgumentParser(
-		description=__doc__.split('\n')[0], formatter_class=argparse.RawDescriptionHelpFormatter
+		description=(__doc__ or '').split('\n')[0], formatter_class=argparse.RawDescriptionHelpFormatter
 	)
-	ap.epilog = __doc__.split('\n', 2)[2]
+	ap.epilog = (__doc__ or '').split('\n', 2)[2]
 	ap.add_argument('repos', nargs='*', metavar='OWNER/REPO')
 	ap.add_argument('--owner')
 	ap.add_argument('--codeberg-owner')

@@ -61,9 +61,9 @@ def main():
 	if cmd is not None:
 		argv = argv[: argv.index('--')]
 	ap = argparse.ArgumentParser(
-		description=__doc__.split('\n')[0], formatter_class=argparse.RawDescriptionHelpFormatter
+		description=(__doc__ or '').split('\n')[0], formatter_class=argparse.RawDescriptionHelpFormatter
 	)
-	ap.epilog = __doc__.split('\n', 2)[2]
+	ap.epilog = (__doc__ or '').split('\n', 2)[2]
 	sp = ap.add_subparsers(dest='cmd', required=True)
 	p = sp.add_parser('start')
 	p.add_argument('name', type=name_type)

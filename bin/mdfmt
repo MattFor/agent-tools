@@ -197,7 +197,7 @@ def fmt(text):
 		if out and (blank or (spaced and prev != 'front')):
 			out.append('')
 		if kind == 'table':
-			chunk = table(chunk, re.match(r'\s*', chunk[0]).group(0))
+			chunk = table(chunk, chunk[0][: len(chunk[0]) - len(chunk[0].lstrip())])
 		elif kind == 'quote':
 			chunk = [re.sub(r'^( {0,3}>)(?=[^\s>])', r'\1 ', q) for q in chunk]
 			inner = re.sub(r'^[\s>]*>', '', chunk[-1])
