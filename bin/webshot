@@ -32,6 +32,7 @@ Exit: 0 loaded, 1 page failed to load (network error or HTTP >= 400), 2 usage, 3
 const report = { url: null, status: null, errors: [], saved: null };
 let proc;
 let profile;
+let receive; // takes each DevTools message
 let done = false;
 let step = 'starting the browser';
 
@@ -133,14 +134,28 @@ function launch(browser, sandbox) {
     const args = [
         '--headless',
         ...(sandbox ? [] : ['--no-sandbox']),
-        '--remote-debugging-port=0',
+        // Not a port: every local user could connect to it and read files through the browser.
+        '--remote-debugging-pipe',
         `--user-data-dir=${profile}`,
         '--hide-scrollbars',
         '--mute-audio'
     ];
-    proc = spawn(browser, args, { detached: true, stdio: ['ignore', 'ignore', 'pipe'] });
+    // The browser reads commands on fd 3 and answers on fd 4, each message ended by a NUL.
+    proc = spawn(browser, args, { detached: true, stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'] });
+    const [, , , commands, answers] = proc.stdio;
     return new Promise((resolve, reject) => {
         let log = '';
+        let buf = '';
+        receive = resolve; // the first answer: DevTools is up
+        answers.setEncoding('utf8').on('data', (d) => {
+            buf += d;
+            if (!d.includes('\0')) return;
+            const messages = buf.split('\0');
+            buf = messages.pop();
+            messages.forEach((m) => receive(JSON.parse(m)));
+        });
+        commands.on('error', () => {}); // the browser is gone: 'close' below says why
+        commands.write('{"id":0,"method":"Browser.getVersion"}\0');
         proc.on('error', (e) => reject(new Error(`cannot run ${browser}: ${e.message}`)));
         // 'close', not 'exit': the whole log is read by then.
         proc.on('close', () =>
@@ -150,28 +165,21 @@ function launch(browser, sandbox) {
                 })
             )
         );
-        proc.stderr.on('data', (d) => {
-            log += d;
-            const m = /DevTools listening on (ws:\/\/\S+)/.exec(log);
-            if (m) resolve(m[1]);
-        });
+        proc.stderr.on('data', (d) => (log += d));
     });
 }
 
 async function main() {
     const o = parseArgs(process.argv.slice(2));
-    if (typeof WebSocket === 'undefined')
-        throw new Error(`needs Node 22+ (global WebSocket), this is ${process.version}`);
     setTimeout(() => finish(3, `timed out after ${o.timeout}s while ${step}`), o.timeout * 1000);
     const browser = findBrowser();
-    const wsUrl = await launch(browser, true).catch((e) => {
+    await launch(browser, true).catch((e) => {
         if (!e.sandbox) throw e;
         say("webshot: warning: Chromium's sandbox cannot start here, so this page runs without it");
         fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5 });
         return launch(browser, false);
     });
 
-    const ws = new WebSocket(wsUrl);
     const pending = new Map();
     const handlers = {};
     let nextId = 0;
@@ -179,21 +187,16 @@ async function main() {
     const send = (method, params = {}) =>
         new Promise((resolve, reject) => {
             pending.set(++nextId, { resolve, reject, method });
-            ws.send(JSON.stringify({ id: nextId, method, params, sessionId }));
+            proc.stdio[3].write(`${JSON.stringify({ id: nextId, method, params, sessionId })}\0`);
         });
-    ws.onmessage = (e) => {
-        const m = JSON.parse(e.data);
+    receive = (m) => {
         const p = pending.get(m.id);
         if (!p) return handlers[m.method]?.(m.params);
         pending.delete(m.id);
         if (m.error) p.reject(new Error(`${p.method}: ${m.error.message}`));
         else p.resolve(m.result);
     };
-    ws.onclose = () => finish(3, `browser closed the DevTools connection while ${step}`);
-    await new Promise((resolve, reject) => {
-        ws.onopen = resolve;
-        ws.onerror = () => reject(new Error(`cannot connect to ${wsUrl}`));
-    });
+    proc.stdio[4].on('close', () => finish(3, `browser closed the DevTools connection while ${step}`));
 
     const { targetId } = await send('Target.createTarget', { url: 'about:blank' });
     const { userAgent } = await send('Browser.getVersion');

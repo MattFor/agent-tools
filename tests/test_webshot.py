@@ -53,7 +53,7 @@ class Webshot(unittest.TestCase):
 		threading.Thread(target=cls.server.serve_forever, daemon=True).start()
 		cls.url = f'http://127.0.0.1:{cls.server.server_address[1]}/'
 		probe = cls.run_webshot(cls.url)
-		if 'no browser found' in probe.stderr or 'needs Node' in probe.stderr:
+		if 'no browser found' in probe.stderr:
 			cls.tearDownClass()
 			raise unittest.SkipTest(probe.stderr.strip())
 
@@ -164,6 +164,7 @@ class Sandbox(unittest.TestCase):
 			self.assertEqual(r.returncode, 3, r.stderr)
 			self.assertEqual(len(starts), 2, starts)
 			self.assertNotIn('--no-sandbox', starts[0].split())
+			self.assertNotIn('--remote-debugging-port', starts[0])
 			self.assertIn('--no-sandbox', starts[1].split())
 			self.assertIn("warning: Chromium's sandbox cannot start here", r.stderr)
 			self.assertIn('stub: second start', r.stderr)
