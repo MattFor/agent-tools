@@ -16,6 +16,8 @@ Steps run one after another under nice, from DIR: "ok   NAME  (1.2s)", "FAIL NAM
 its output, "skip NAME  (why)". -v prints every step's full output. --fix runs the fixing variants of formatters and
 linters instead of their checks. --only keeps the lint steps (formats, linters, type checks) or the test steps.
 Exit 0 when nothing failed, 1 when a step failed, 2 on usage errors.
+Lint steps run the repo's code too (package.json scripts, build scripts, node_modules/.bin, .venv): in a repo you do
+not trust, run check in a sandbox.
 """
 
 import argparse

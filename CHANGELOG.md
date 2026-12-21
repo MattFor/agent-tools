@@ -1,5 +1,30 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- `subst` refuses a block whose SEARCH holds a `=======` line. That line ended SEARCH early, and the rest went into the file.
+- `on HOST put` and `get` copy a link to a file as that file, as `cp` does. `put` onto a link writes to the file it points at, and so does `get` with a file name as DEST. Before, the link was replaced.
+- `on HOST put` exits with 1 when a copy differs from the local file.
+- `webshot` talks to the browser over a pipe instead of a local port, and the browser ends when `webshot` is killed.
+- `gh-dependabot` no longer takes a user account named `dependabot` or `renovate` for the bot, and merges only the commit whose checks it read. Other names in `--bots` still match user accounts.
+- `claude-usage` accepts a `CLAUDE_USAGE_URL` on this machine only.
+- `xlab input --when-idle` needs at least 10 seconds on a real desktop.
+
+### Fixed
+
+- `on HOST put` and `get` copy files whose names start with `-`. Such a name was read as an option of `tar`, which could run a command.
+- `on all` no longer loses the output and exit code of a host that prints bytes that are not text.
+- `subst` keeps every edit when one call names a file in two ways, and changes no file when one of them cannot be written.
+- `subst` keeps a blank line at the end of REPLACE when it adapts the indentation. `subst -h` shows the block format.
+- `mdfmt` leaves `$$` math, HTML comments, `<pre>`, `<script>`, `<style>` and code in nested lists alone, and keeps CRLF line ends. A heading or list right after a table no longer becomes a table row.
+- `mdfmt` is fast on very long lines and never leaves half a file.
+- `waitfor`, `nbdump`, `jshape`, `droid log` and `postmortem` show control characters as symbols, so that text cannot drive the terminal.
+- `transcript` finds sessions whose folder name holds a UUID, and terms with quotes, backslashes or a leading `-`. A damaged record no longer stops a search.
+- `transcript` and `postmortem` explain a bad date instead of failing.
+- `reclaim` does not list a `build` or `dist` folder that git tracks. It marks a `~/.cache` folder that holds git checkouts for review, because they can hold unsaved work.
+
 ## [1.1.0] - 01:22 CET 20-12-2026
 
 ### Added
@@ -23,7 +48,6 @@
 - An `xlab up` display no longer resets when its last client disconnects, so the pointer and root window state stay between commands.
 - `transcript` shows dates for Cursor and Grok sessions, and `find --since` finds them.
 - `waitfor gone` warns when its pattern looks like a Claude Code task id, which is not a process.
-
 - `on HOST -d` skips displays served by Xvfb, Xephyr or Xvnc, so it finds the desktop while a test display runs.
 - `mdfmt` skips a `.md` file that is not UTF-8 text, such as an encrypted one. It stopped with an error before.
 - `on HOST -d` takes the D-Bus address that most desktop processes share and whose socket exists. A login helper
