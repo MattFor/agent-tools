@@ -6,8 +6,8 @@
 	xlab input [-w WIN] STEPS...                click X Y | dclick X Y | rclick X Y | move X Y | drag X1 Y1 X2 Y2
 	                                            scroll up|down|left|right N | key COMBO | type TEXT | wait SECS | focus
 	xlab idle                                   milliseconds since the last keyboard or mouse input on the display
-	xlab -d :0 input --when-idle SECS STEPS...  input on a real desktop: waits until its user has been idle SECS,
-	                                            stops (exit 3) when they touch it, puts the pointer back
+	xlab -d :0 input --when-idle SECS STEPS...  input on a real desktop: waits until its user has been idle SECS
+	                                            (at least 10), stops (exit 3) when they touch it, puts the pointer back
 	xlab shot [-w WIN|root] [--crop WxH+X+Y] [--scale W] [--settle] FILE.png   print "FILE WxH BYTESB"
 	                                            (also `shot WIN FILE.png`); --settle waits until the screen
 	                                            stops changing (at most 5 s) instead of a fixed sleep
@@ -473,6 +473,8 @@ def main():
 			f'refusing to {what} :{n}, a real display (xlab up gives a private one; reading needs an explicit -d, '
 			'input -d and --when-idle SECS)'
 		)
+	if n < 90 and live and not (args.when_idle or 0) >= 10:  # not "<": nan compares false
+		die('--when-idle needs at least 10 seconds on a real display', 2)
 	os.environ['DISPLAY'] = disp
 	if args.cmd == 'idle':
 		print(idle_ms())

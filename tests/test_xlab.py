@@ -118,6 +118,12 @@ class Refusals(unittest.TestCase):
 		self.assertEqual(r.returncode, 1)
 		self.assertIn('refusing', r.stderr)
 
+	def test_real_display_needs_a_user_who_is_idle(self):
+		for secs in ('0', '9', 'nan'):
+			r = xlab('-d', ':0', 'input', '--when-idle', secs, 'wait', '0')
+			self.assertEqual(r.returncode, 2)
+			self.assertIn('at least 10 seconds', r.stderr)
+
 	def test_up_display_must_be_private(self):
 		r = xlab('up', '640x480', ':5')
 		self.assertEqual(r.returncode, 2)
