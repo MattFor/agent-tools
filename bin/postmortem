@@ -401,6 +401,11 @@ def main():
 	p.add_argument('--logdir', default='/var/log', help=argparse.SUPPRESS)
 	p.add_argument('--limit', type=int, default=120, metavar='S', help='seconds per disk scan')
 	a = p.parse_args()
+	if a.end:
+		try:
+			datetime.fromisoformat(a.end)
+		except ValueError:
+			p.error(f'--end {a.end!r} is not YYYY-MM-DD HH:MM[:SS]')
 	root = os.geteuid() == 0
 	user = os.environ.get('SUDO_USER') if root else None
 	home = pwd.getpwnam(user).pw_dir if user else os.path.expanduser('~')

@@ -65,8 +65,12 @@ def files(agent=None):
 			continue
 		for root in [roots] if isinstance(roots, str) else roots:
 			for p in glob.glob(f'{root}/{pats[a]}', recursive=True):
-				# Claude subagents live in <session>/subagents/; they count as part of that session.
-				ids = UUID.findall(p)
+				if not os.path.exists(p):
+					continue  # a dangling link, or removed meanwhile
+				# Claude subagents live in <session>/subagents/; they count as part of that session. The project folder
+				# is left out: it is named after a cwd, which can hold a UUID (a scratchpad), the same for every session.
+				rel = os.path.relpath(p, root)
+				ids = UUID.findall(rel.partition('/')[2] if a == 'claude' else rel)
 				if a == 'claude' and ids and '/memory/' not in p:
 					out.append((a, ids[0], p))
 				elif a != 'claude' and ids:
@@ -128,9 +132,15 @@ def events(agent, path):
 				continue
 			if not isinstance(d, dict):
 				continue
-			for e in parse(d):
+			try:
+				found = list(parse(d))
+			except (AttributeError, TypeError, KeyError):
+				continue  # one odd record must not stop the search of every session
+			for e in found:
+				if not isinstance(e.get('text', ''), str):
+					continue
 				# Some records (summaries, replays) carry no time: they belong where they sit.
-				last = e['t'] = e['t'] or last
+				last = e['t'] = (e['t'] if isinstance(e['t'], str) else '') or last
 				yield e
 
 
@@ -397,7 +407,10 @@ def resolve(prefix):
 def candidates(terms, regex, agent):
 	"""Files that can contain the first plain term (grep -l is far faster than parsing every line)."""
 	all_files = files(agent)
-	if regex or not terms or not shutil.which('grep'):
+	# The files hold JSON, once or twice encoded, where a quote or a backslash looks different: grep for the longest
+	# part of the term without them.
+	plain = '' if regex or not terms else max(re.split(r'["\\\x00-\x1f]+', terms[0]), key=len)
+	if not plain or not shutil.which('grep'):
 		return all_files
 	roots = [
 		r
@@ -409,7 +422,7 @@ def candidates(terms, regex, agent):
 	if not roots:
 		return []
 	r = subprocess.run(
-		['grep', '-rlFi', '--include=*.jsonl', '--include=*.json', terms[0], *roots],
+		['grep', '-rlFi', '--include=*.jsonl', '--include=*.json', '-e', plain, *roots],
 		capture_output=True,
 		text=True,
 		check=False,
@@ -525,6 +538,14 @@ def cmd_tools(a):
 				print(visible(f'{local(e["t"])[11:19]} {e["name"]:12} {one_line(s, 300)}'))
 
 
+def when(s):
+	try:
+		datetime.fromisoformat(s)
+	except ValueError:
+		raise argparse.ArgumentTypeError(f'{s!r} is not YYYY-MM-DD[ HH:MM[:SS]]') from None
+	return s
+
+
 def main():
 	ap = argparse.ArgumentParser(
 		description=__doc__.split('\n')[0], formatter_class=argparse.RawDescriptionHelpFormatter
@@ -536,14 +557,16 @@ def main():
 	p.add_argument('-a', '--agent', choices=agents)
 	p.add_argument('-p', '--proj')
 	p.add_argument('-n', type=int)
-	p.add_argument('--since', help='YYYY-MM-DD[ HH:MM]: sessions written since then (all of them unless -n)')
-	p.add_argument('--at', help="'YYYY-MM-DD HH:MM[:SS]': only sessions last written in the --within minutes before it")
+	p.add_argument('--since', type=when, help='YYYY-MM-DD[ HH:MM]: sessions written since then (all of them unless -n)')
+	p.add_argument(
+		'--at', type=when, help="'YYYY-MM-DD HH:MM[:SS]': only sessions last written in the --within minutes before it"
+	)
 	p.add_argument('--within', type=int, default=60, metavar='MIN')
 	p = sp.add_parser('find')
 	p.add_argument('terms', nargs='+')
 	p.add_argument('-r', '--regex', action='store_true')
 	p.add_argument('--role', choices=['user', 'assistant', 'tool', 'result'])
-	p.add_argument('--since', help='YYYY-MM-DD')
+	p.add_argument('--since', type=when, help='YYYY-MM-DD')
 	p.add_argument('-a', '--agent', choices=agents)
 	p.add_argument('-p', '--proj')
 	p.add_argument('-n', type=int, default=30)
@@ -565,9 +588,7 @@ def main():
 	if a.cmd == 'sessions' and a.n is None:
 		a.n = 10**9 if a.since else 20
 	if getattr(a, 'since', None):
-		import datetime
-
-		a.since_ts = datetime.datetime.fromisoformat(a.since).timestamp()
+		a.since_ts = datetime.fromisoformat(a.since).timestamp()
 	try:
 		{'sessions': cmd_sessions, 'find': cmd_find, 'show': cmd_show, 'tools': cmd_tools}[a.cmd](a)
 	except BrokenPipeError:

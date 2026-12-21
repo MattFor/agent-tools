@@ -250,6 +250,35 @@ class Transcript(unittest.TestCase):
 		self.assertEqual(self.run_t('find', 'notes', '-a', 'cursor', '--since', '2026-12-18').stdout, '')
 		self.assertIn('04:20:00 assistant Reading the notes.', self.run_t('show', 'cccccccc').stdout)
 
+	def test_a_project_folder_named_with_a_uuid(self):
+		folder = f'{self.d}/claude/projects/-tmp-0ce87dea-1111-4111-8111-111111111111'
+		self.addCleanup(shutil.rmtree, folder)
+		for n in ('bbbbbbb1', 'bbbbbbb2'):
+			msg = {'role': 'user', 'content': f'say "use strict" --version {n}'}
+			jsonl(
+				f'{folder}/{n}-1111-4111-8111-111111111111.jsonl',
+				[
+					{'timestamp': 5, 'message': msg},
+					{'timestamp': '2026-11-21T10:00:00Z', 'message': 'odd'},
+					{'timestamp': '2026-11-21T10:00:00Z', 'cwd': 7, 'message': msg},
+				],
+			)
+		os.symlink('/nonexistent', f'{folder}/bbbbbbb3-1111-4111-8111-111111111111.jsonl')
+		r = self.run_t('sessions', '-a', 'claude')
+		self.assertEqual(r.returncode, 0, r.stderr)
+		self.assertIn('bbbbbbb1', r.stdout)
+		self.assertIn('bbbbbbb2', r.stdout)
+		self.assertIn('use strict', self.run_t('show', 'bbbbbbb1').stdout)
+		# Terms that JSON escapes, or that look like an option of grep.
+		self.assertIn('bbbbbbb1', self.run_t('find', '"use strict"').stdout)
+		self.assertIn('bbbbbbb1', self.run_t('find', '--', '--version').stdout)
+
+	def test_bad_date_is_a_usage_error(self):
+		for args in (('sessions', '--since', 'yesterday'), ('sessions', '--at', 'x'), ('find', 'x', '--since', 'x')):
+			r = self.run_t(*args)
+			self.assertEqual(r.returncode, 2)
+			self.assertIn('YYYY-MM-DD', r.stderr)
+
 	def test_show_and_tools_by_prefix(self):
 		out = self.run_t('show', SID[:8]).stdout
 		self.assertIn('Deploying now.', out)
