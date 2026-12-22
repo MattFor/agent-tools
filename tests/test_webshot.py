@@ -139,7 +139,7 @@ class Webshot(unittest.TestCase):
 					break
 				time.sleep(0.1)
 			out = os.path.join(self.d, 'attached.png')
-			r = self.run_webshot('--attach', port, out, '--eval', 'i.value')
+			r = self.run_webshot('--attach', port, '--match', self.url, out, '--eval', 'i.value')
 			self.assertEqual((r.returncode, json.loads(r.stdout or 'null')), (0, 'kept'), r.stderr)
 			self.assertGreater(png_size(out)[0], 0)
 			r = self.run_webshot('--attach', port, '--match', 'elsewhere')
