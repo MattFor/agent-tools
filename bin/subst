@@ -18,7 +18,7 @@ retyping it. If any block fails, nothing is written. -n prints the diff without 
 The first ======= line ends SEARCH: a block whose SEARCH holds such a line itself is refused (use a "..." range).
 When SEARCH differs from the file only in indentation (tabs for spaces, or a common indent left out) and
 that match is unique, it is used and REPLACE gets the file's indentation. -b DIR copies each file into DIR
-before it is changed.
+before it is changed. A Markdown file that was in mdfmt's layout stays in it: no mdfmt run is needed after.
 """
 
 import argparse
@@ -28,6 +28,8 @@ import re
 import shutil
 import sys
 import tempfile
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
 
 START, MID, END = '<<<<<<< SEARCH', '=======', '>>>>>>> REPLACE'
 RANGE = re.compile(r'\r?\n\.\.\.\r?\n')
@@ -149,6 +151,19 @@ def span(text, head, tail):
 	return (start, end + len(tail)) if end >= 0 else 'range end not found after its start' + hint(text, tail)
 
 
+def markdown(old, new):
+	"""new in mdfmt's layout when old was in it, so that a file with another layout gets no unrelated changes."""
+	tool = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'mdfmt')
+	if '\r\n' in new or not os.path.isfile(tool):
+		return new
+	sys.dont_write_bytecode = True
+	spec = spec_from_loader('mdfmt', SourceFileLoader('mdfmt', tool))
+	assert spec and spec.loader
+	mdfmt = module_from_spec(spec)
+	spec.loader.exec_module(mdfmt)
+	return mdfmt.fmt(new) if mdfmt.fmt(old) == old else new
+
+
 def main():
 	ap = argparse.ArgumentParser(
 		description=(__doc__ or '').split('\n')[0], formatter_class=argparse.RawDescriptionHelpFormatter
@@ -215,6 +230,9 @@ def main():
 		counts[path] = counts.get(path, 0) + n
 	if errors:
 		sys.exit('\n'.join(errors) + '\nsubst: nothing written')
+	for path, text in texts.items():
+		if path.lower().endswith(('.md', '.markdown')) and text != orig[path]:
+			texts[path] = markdown(orig[path], text)
 
 	todo, renamed = [], False
 	try:

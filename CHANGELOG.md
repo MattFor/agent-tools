@@ -2,8 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- `tmphome` runs a command with a throwaway home: new XDG folders, GnuPG home, runtime folder and temp folder, removed at the end.
+- `webshot --attach PORT` works in a page of a running browser or Electron app.
+- `waitfor task ID` waits for a background task of Claude Code. `--tail N` prints the last lines of a log, file or task.
+
 ### Changed
 
+- `subst` keeps a Markdown file in the layout of `mdfmt` when it was in that layout before the edit.
 - `subst` refuses a block whose SEARCH holds a `=======` line. That line ended SEARCH early, and the rest went into the file.
 - `on HOST put` and `get` copy a link to a file as that file, as `cp` does. `put` onto a link writes to the file it points at, and so does `get` with a file name as DEST. Before, the link was replaced.
 - `on HOST put` exits with 1 when a copy differs from the local file.
@@ -15,6 +22,7 @@
 
 ### Fixed
 
+- `check` no longer runs unittest in a repo whose `tests` folder holds no Python tests.
 - `on HOST put` and `get` copy files whose names start with `-`. Such a name was read as an option of `tar`, which could run a command.
 - `on all` no longer loses the output and exit code of a host that prints bytes that are not text.
 - `subst` keeps every edit when one call names a file in two ways, and changes no file when one of them cannot be written.
@@ -24,6 +32,10 @@
 - `waitfor`, `nbdump`, `jshape`, `droid log` and `postmortem` show control characters as symbols, so that text cannot drive the terminal.
 - `transcript` finds sessions whose folder name holds a UUID, and terms with quotes, backslashes or a leading `-`. A damaged record no longer stops a search.
 - `transcript` and `postmortem` explain a bad date instead of failing.
+- `reclaim` names the command that still runs from a folder, and marks a `~/.cache` folder with disk images, dumps, backups or a pid file for review. Before, it suggested `rm -rf` for both.
+- `mdfmt` leaves a table alone when a row has more cells than the header. Before, it added a column.
+- `transcript` shows the real folder of a Cursor session when its name holds a `-`.
+- `droid` leaves the adb server on when another program uses it by then.
 - `reclaim` does not list a `build` or `dist` folder that git tracks. It marks a `~/.cache` folder that holds git checkouts for review, because they can hold unsaved work.
 
 ## [1.1.0] - 01:22 CET 20-12-2026

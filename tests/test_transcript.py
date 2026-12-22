@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -240,6 +241,15 @@ class Transcript(unittest.TestCase):
 		self.assertEqual(self.run_t('sessions', '--since', '2999-01-01').stdout, '')
 		raw = self.run_t('show', 'cccccccc', '--raw').stdout
 		self.assertIn('04:20:00 user\nport the tower game\n', raw)
+
+	def test_a_cursor_folder_with_a_dash(self):
+		folder = os.path.join(os.path.realpath(self.d), 'my-app')
+		os.makedirs(folder)
+		slug = re.sub(r'[^A-Za-z0-9]+', '-', folder).strip('-')
+		row = {'role': 'user', 'message': {'content': [{'type': 'text', 'text': 'dash'}]}}
+		sid = 'dddddddd-1111-2222-3333-444444444444'
+		jsonl(f'{self.d}/home/.cursor/projects/{slug}/agent-transcripts/{sid}/{sid}.jsonl', [row])
+		self.assertRegex(self.run_t('sessions', '-a', 'cursor').stdout, r'dddddddd  \S*my-app  dash')
 
 	def test_cursor_times_from_the_tag(self):
 		self.assertIn(

@@ -65,9 +65,11 @@ def pad(text, w, align):
 
 def table(rows, indent):
 	head, delim, body = cells(rows[0]), cells(rows[1]), [cells(r) for r in rows[2:]]
-	n = max(len(head), len(delim), *(len(r) for r in body)) if body else max(len(head), len(delim))
+	n = len(head)
+	# Markdown shows no cell past the header's last one (often a | that should be \|): a new column would.
+	if any(len(r) > n for r in body):
+		return rows
 	grid = [r + [''] * (n - len(r)) for r in [head, *body]]
-	delim += ['-'] * (n - len(delim))
 	align = [
 		'center'
 		if d.startswith(':') and d.endswith(':')

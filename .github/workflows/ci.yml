@@ -42,8 +42,9 @@ jobs:
 
       - name: Shell
         run: |
-          shellcheck install
+          shellcheck install bin/tmphome
           shfmt -d -i 4 -ci -bn install
+          shfmt -d bin/tmphome
 
       - name: Prettier
         run: |

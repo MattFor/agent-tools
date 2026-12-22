@@ -167,6 +167,18 @@ class Subst(unittest.TestCase):
 		self.assertEqual(r.returncode, 0, r.stderr)
 		self.assertEqual(self.read(self.a), '\tif x:\n\t\ta()\n\n\tb()\n')
 
+	def test_markdown_keeps_the_mdfmt_layout(self):
+		path = os.path.join(self.d, 'table.md')
+		for text, want in (
+			('| a | b |\n|---|---|\n| 1 | 2 |\n', '| a      | b |\n|--------|---|\n| longer | 2 |\n'),
+			('| a|b |\n|-|-|\n| 1 |2 |\n', '| a|b |\n|-|-|\n| longer |2 |\n'),
+		):
+			with open(path, 'w') as f:
+				f.write(text)
+			r = self.run_subst(block('| 1 |', '| longer |'), path)
+			self.assertEqual(r.returncode, 0, r.stderr)
+			self.assertEqual(self.read(path), want)
+
 	def test_help_shows_the_block_format(self):
 		self.assertIn('<<<<<<< SEARCH', self.run_subst('', '-h').stdout)
 

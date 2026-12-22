@@ -103,9 +103,20 @@ def server_runs():
 	return True
 
 
+def server_in_use():
+	"""Whether another program holds a connection to the adb server (a logcat, scrcpy, an IDE)."""
+	port = int(os.environ.get('ANDROID_ADB_SERVER_PORT') or 5037)
+	try:
+		with open('/proc/net/tcp') as f:
+			rows = [line.split() for line in f][1:]
+	except OSError:
+		return False
+	return any(r[2].endswith(f':{port:04X}') and r[3] == '01' for r in rows)
+
+
 @atexit.register
 def stop_server():
-	if RUN.started and RUN.adb:
+	if RUN.started and RUN.adb and not server_in_use():
 		subprocess.run([RUN.adb, 'kill-server'], capture_output=True, check=False)
 
 

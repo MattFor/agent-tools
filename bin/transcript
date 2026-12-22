@@ -18,6 +18,7 @@ and VIBE_HOME.
 """
 
 import argparse
+import functools
 import glob
 import json
 import os
@@ -122,8 +123,7 @@ def events(agent, path):
 	if agent == 'cursor':
 		m = re.search(r'/(?:\.cursor|\.grok/agent-host)/projects/([^/]+)/', path)
 		if m:
-			slug = '/' + m.group(1).replace('-', '/')
-			yield {'t': '', 'role': 'cwd', 'text': slug}
+			yield {'t': '', 'role': 'cwd', 'text': unslug(m.group(1)) or '/' + m.group(1).replace('-', '/')}
 	with open(path, errors='replace') as f:
 		for line in f:
 			try:
@@ -220,6 +220,22 @@ def agy_ev(d):
 				yield {'t': t, 'role': 'tool', 'name': tc.get('name'), 'input': tc.get('args') or {}}
 	elif kind == 'GENERIC' and d.get('content'):
 		yield {'t': t, 'role': 'result', 'text': str(d['content'])}
+
+
+@functools.cache
+def unslug(slug, base='/'):
+	"""The existing folder whose path Cursor wrote as slug: it turns / and other signs into -, so names decide."""
+	try:
+		names = [e.name for e in os.scandir(base) if e.is_dir()]
+	except OSError:
+		return None
+	for name in sorted(names, key=len, reverse=True):
+		s = re.sub(r'[^A-Za-z0-9]+', '-', name).strip('-')
+		if s and slug == s:
+			return os.path.join(base, name)
+		if s and slug.startswith(s + '-') and (found := unslug(slug[len(s) + 1 :], os.path.join(base, name))):
+			return found
+	return None
 
 
 def cursor_time(txt):

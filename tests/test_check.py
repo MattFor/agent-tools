@@ -81,7 +81,9 @@ class Check(unittest.TestCase):
 		self.assertRegex(r.stdout, r'(?m)^ok   shfmt -d  \(')
 
 	def test_missing_tools_are_skipped(self):
-		root = self.repo('mixed', {'Cargo.toml': '', 'a.py': 'x = 1\n', 'pyrightconfig.json': '{}', 'tests/t.py': ''})
+		root = self.repo(
+			'mixed', {'Cargo.toml': '', 'a.py': 'x = 1\n', 'pyrightconfig.json': '{}', 'tests/test_t.py': ''}
+		)
 		r = self.run_check(root, env=self.stubbed())
 		self.assertEqual(r.returncode, 0, r.stdout)
 		lines = r.stdout.splitlines()
@@ -141,6 +143,10 @@ class Check(unittest.TestCase):
 		r = self.run_check(root, '--only', 'test')
 		self.assertEqual(r.returncode, 0, r.stdout)
 		self.assertRegex(r.stdout, r'^ok   python3 -m unittest discover -s tests  \(\d+\.\ds\)\n$')
+
+	def test_a_tests_folder_without_python_tests_is_no_unittest_step(self):
+		r = self.run_check('--only', 'test', self.repo('sh', {'a.py': 'x = 1\n', 'tests/run.sh': 'true\n'}))
+		self.assertNotIn('unittest', r.stdout)
 
 	def test_project_venv_comes_first(self):
 		root = self.repo(

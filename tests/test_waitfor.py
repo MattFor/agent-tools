@@ -84,6 +84,36 @@ class Waitfor(unittest.TestCase):
 		self.assertEqual(r.returncode, 0, r.stderr)
 		self.assertIn('ERROR boom', r.stdout)
 
+	def test_tail(self):
+		p = os.path.join(self.d, 'log')
+		write(p, 'one\ntwo\nthree\n')
+		r = self.run_waitfor('log', p, 'one', '--tail', '2')
+		self.assertEqual(r.stdout.splitlines()[:2], ['two', 'three'])
+		r = self.run_waitfor('-t', '0.3', 'log', p, 'never', '--tail', '1')
+		self.assertEqual((r.returncode, r.stdout), (124, 'three\n'))
+
+	def test_task(self):
+		tasks = os.path.join(self.d, f'claude-{os.getuid()}', '-home-me', 'session', 'tasks')
+		os.makedirs(tasks)
+		env = {**os.environ, 'CLAUDE_CODE_TMPDIR': self.d}
+
+		def run(*args):
+			return subprocess.run(
+				[sys.executable, BIN, '-t', '0.3', 'task', *args], env=env, check=False, capture_output=True, text=True
+			)
+
+		self.assertIn('no output file', run('babc123').stderr)
+		write(os.path.join(tasks, 'babc123.output'), 'building\n')
+		r = run('babc123')
+		self.assertEqual(r.returncode, 124)
+		self.assertIn('still runs', r.stderr)
+		write(os.path.join(tasks, 'babc123.output'), 'done\n[exited with code 0]\n', 'a')
+		r = run('babc123', '--tail', '2')
+		self.assertEqual((r.returncode, r.stdout.splitlines()[0]), (0, 'done'), r.stderr)
+		write(os.path.join(tasks, 'bad.output'), '[exited with code 3]\n')
+		self.assertEqual(run('bad').returncode, 1)
+		self.assertEqual(run('../x').returncode, 2)
+
 	def test_pause_grows_with_the_wait(self):
 		pause = runpy.run_path(BIN)['pause']
 		self.assertEqual([pause(s) for s in (0, 10, 60, 200, 7200)], [0.5, 0.5, 3, 10, 10])

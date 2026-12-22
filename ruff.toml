@@ -1,5 +1,5 @@
 extend-include = ["bin/*"]
-extend-exclude = ["bin/webshot"]
+extend-exclude = ["bin/webshot", "bin/tmphome"]
 
 line-length = 120
 target-version = "py311"

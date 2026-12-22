@@ -6,7 +6,8 @@
 PATH defaults to $HOME. Lists what regenerates or is disposable, biggest first: Rust target/ dirs, node_modules,
 Python venvs and caches, build/dist/.next/.gradle/.parcel-cache beside a project file (not when git tracks files in
 it: then it is source), ~/.cache subdirs and other tool caches, the trash, core dumps, and big old files in
-~/downloads. A ~/.cache subdir that holds git checkouts is marked for review, because they can hold unsaved work.
+~/downloads. A ~/.cache subdir that holds git checkouts, disk images, dumps, backups or a pid file is marked for
+review, and so is a folder that a command on your PATH runs from.
 One row per item: size, age (of the newest file inside), kind, path, the command that frees it; then a total. Symlinks
 are never followed, each PATH stays on its filesystem, and sizes are disk blocks with hard links counted once.
 --min is the smallest size shown (K, M, G, T suffixes), --older the age in days a download needs (30), -n the number of
@@ -14,6 +15,7 @@ rows (40). --json prints a list of objects (path, size in bytes, age_days, kind,
 """
 
 import argparse
+import functools
 import glob
 import json
 import os
@@ -59,6 +61,8 @@ PROJECT_FILES = {
 	'tsconfig.json',
 }
 CORE = re.compile(r'core(\.\d+)?')
+# Files that no program makes again, or that show a running one.
+DATA = re.compile(r'\.(qcow2|img|vdi|vmdk|dump|sql|bak|gpg|age|pid|sock)(\.(gz|xz|zst|bz2))?$')
 # Commands that measure what this scan cannot see.
 OTHERS = ('docker system df', 'podman system df', 'journalctl --disk-usage', 'flatpak uninstall --unused')
 
@@ -67,6 +71,26 @@ def holds_checkout(path):
 	"""Whether path is a git checkout or worktree, or holds one up to two levels down."""
 	subs = (os.path.join(glob.escape(path), sub, '.git') for sub in ('', '*', '*/*'))
 	return any(glob.glob(s, include_hidden=True) for s in subs)
+
+
+def holds_data(path):
+	"""The name of a file up to two levels down that is not a cache, or None."""
+	names = (n for sub in ('*', '*/*') for n in glob.iglob(os.path.join(glob.escape(path), sub), include_hidden=True))
+	return next((os.path.basename(n) for n in names if DATA.search(n)), None)
+
+
+@functools.cache
+def commands():
+	"""[(real path, name)] of every link on PATH and of every PATH folder."""
+	out = []
+	for d in {os.path.realpath(p) for p in os.get_exec_path() if p}:
+		out.append((d, os.path.basename(d)))
+		try:
+			with os.scandir(d) as it:
+				out += [(os.path.realpath(e.path), e.name) for e in it if e.is_symlink()]
+		except OSError:
+			continue
+	return out
 
 
 def tracked(path):
@@ -87,6 +111,8 @@ def classify(e, siblings):
 	if os.path.dirname(e.path) == CACHE_HOME:
 		if holds_checkout(e.path):
 			return 'checkouts', 'review for unsaved work, then rm'
+		if name := holds_data(e.path):
+			return 'data', f'review: it holds {name}'
 		return 'cache', 'rm -rf'
 	if e.name == 'target' and ('Cargo.toml' in siblings or os.path.exists(os.path.join(e.path, 'CACHEDIR.TAG'))):
 		return 'rust-target', 'cargo clean'
@@ -141,6 +167,9 @@ def scan(roots, min_size, older, now):
 		age = max(0, int((now - newest) // 86400))
 		if download and (size < min_size or age < older):
 			return False
+		real = os.path.realpath(path) + os.sep
+		if size >= min_size and (name := next((n for p, n in commands() if (p + os.sep).startswith(real)), None)):
+			hint = f'in use: the command {name} runs from it'
 		found[path] = {'path': path, 'size': size, 'age_days': age, 'kind': kind, 'hint': hint}
 		return True
 

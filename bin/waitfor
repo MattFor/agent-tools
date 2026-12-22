@@ -7,6 +7,8 @@
 	waitfor ... gone PID|PATTERN                   until it no longer exists
 	waitfor ... log FILE REGEX                     until a line matching REGEX appears (lines already there count)
 	waitfor ... file PATH                          until it exists and is non-empty
+	waitfor ... task ID                            until Claude Code's background task ID has ended (exit 1 when it failed)
+	        log|file|task ... --tail N             then, or at the timeout, print the last N lines of the file
 	waitfor ... ci [-R OWNER/REPO] [SHA]           GitHub Actions runs for SHA (default HEAD, or the newest commit of -R): wait for all to finish,
 	                                               print "CONCLUSION URL WORKFLOW" per run, failed logs' tails
 	        ci ... [-w WORKFLOW] [--new]           only that workflow (name or file); only runs started after waitfor did
@@ -16,11 +18,12 @@
 
 -t is the timeout in seconds, -q drops the success line, -i the pause between checks. Without -i the pause is 0.5 s
 and grows with the wait, up to 10 s after 200 s. Exit 0 when met (one line: what, after how long), 124 on timeout
-(one line: the last state seen), 1 when a ci run did not succeed, 2 on usage/setup errors. proc/gone never match waitfor itself or the shells that started it; gone warns when its
+(one line: the last state seen), 1 when a ci run or a task did not succeed, 2 on usage/setup errors. proc/gone never match waitfor itself or the shells that started it; gone warns when its
 pattern looks like a Claude Code task id, which is not a process. ci needs gh; it defaults to -t 1800 -i 10.
 """
 
 import argparse
+import glob
 import json
 import os
 import re
@@ -40,7 +43,7 @@ def die(msg) -> NoReturn:
 	sys.exit(2)
 
 
-OPTS = {'quiet': False}
+OPTS = {'quiet': False, 'tail': 0, 'path': '', 'code': 0}
 CONTROL = re.compile(r'[\x00-\x08\x0b-\x1f\x7f-\x9f]')
 
 
@@ -54,6 +57,18 @@ def pause(took):
 	return min(max(took / 20, 0.5), 10)
 
 
+def show_tail():
+	"""The last lines of the file waited on (--tail N)."""
+	if OPTS['tail']:
+		try:
+			with open(OPTS['path'], 'rb') as f:
+				f.seek(max(os.fstat(f.fileno()).st_size - 65536, 0))
+				lines = f.read().decode(errors='replace').splitlines()
+		except OSError:
+			return
+		print('\n'.join(visible(x) for x in lines[-OPTS['tail'] :]), flush=True)
+
+
 def poll(check, timeout, interval=None):
 	"""Call check(seconds left) until it returns (True, msg); print msg, or exit 124 with the last msg."""
 	start = time.monotonic()
@@ -61,10 +76,12 @@ def poll(check, timeout, interval=None):
 		ok, msg = check(max(timeout - (time.monotonic() - start), 0.1))
 		took = time.monotonic() - start
 		if ok:
+			show_tail()
 			if not OPTS['quiet']:
 				print(visible(f'{msg} after {took:.1f}s'))
 			return
 		if took >= timeout:
+			show_tail()
 			print(visible(f'waitfor: timed out after {timeout:g}s: {msg}'), file=sys.stderr)
 			sys.exit(124)
 		time.sleep(min(pause(took) if interval is None else interval, timeout - took))
@@ -180,6 +197,32 @@ def file(path):
 		except OSError:
 			return False, f'{path} does not exist'
 		return size > 0, f'{path} has {size} bytes'
+
+	return check
+
+
+def task(ident):
+	"""A background task of Claude Code: its output file ends with a line "[exited with code N]"."""
+	if not re.fullmatch(r'[\w-]+', ident):
+		die(f'{ident!r} is not a task id')
+	root = os.environ.get('CLAUDE_CODE_TMPDIR') or '/tmp'
+	done = re.compile(r'^\[exited with code (-?\d+)\]$', re.MULTILINE)
+
+	def check(_):
+		found = glob.glob(f'{root}/claude-{os.getuid()}/*/*/tasks/{ident}.output')
+		if not found:
+			return False, f'no output file of task {ident} under {root}/claude-{os.getuid()}'
+		OPTS['path'] = found[0]
+		try:
+			with open(found[0], 'rb') as f:
+				f.seek(max(os.fstat(f.fileno()).st_size - 4096, 0))
+				m = done.findall(f.read().decode(errors='replace'))
+		except OSError as e:
+			return False, f'{found[0]}: {e.strerror}'
+		if not m:
+			return False, f'task {ident} still runs'
+		OPTS['code'] = int(m[-1])
+		return True, f'task {ident} exited with code {m[-1]}'
 
 	return check
 
@@ -341,7 +384,11 @@ def main():
 	p = sp.add_parser('log', parents=[common])
 	p.add_argument('path')
 	p.add_argument('regex')
-	sp.add_parser('file', parents=[common]).add_argument('path')
+	tails = [p, sp.add_parser('file', parents=[common]), sp.add_parser('task', parents=[common])]
+	tails[1].add_argument('path')
+	tails[2].add_argument('id')
+	for p in tails:
+		p.add_argument('--tail', type=int, default=0, metavar='N', help='print the last N lines of the file at the end')
 	p = sp.add_parser('ci', parents=[common])
 	p.add_argument('-R', '--repo', metavar='OWNER/REPO')
 	p.add_argument('-w', '--workflow', metavar='WORKFLOW', help='name or file of one workflow')
@@ -351,6 +398,7 @@ def main():
 	p.add_argument('sha', nargs='?')
 	a = ap.parse_args(argv)
 	OPTS['quiet'] = getattr(a, 'quiet', False)
+	OPTS['tail'], OPTS['path'] = max(getattr(a, 'tail', 0), 0), getattr(a, 'path', '')
 	if cmd is not None and (a.kind or not cmd):
 		ap.error('give either a check or -- CMD...')
 	if a.kind == 'ci':
@@ -363,12 +411,14 @@ def main():
 		'gone': lambda: proc(a.pattern, True),
 		'log': lambda: log(a.path, a.regex),
 		'file': lambda: file(a.path),
+		'task': lambda: task(a.id),
 	}[a.kind]
 	try:
 		check = make()
 	except (re.error, ValueError) as e:
 		die(f'bad argument: {e}')
 	poll(check, getattr(a, 't', 60), getattr(a, 'i', None))
+	sys.exit(1 if OPTS['code'] else 0)
 
 
 if __name__ == '__main__':

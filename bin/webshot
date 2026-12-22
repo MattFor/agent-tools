@@ -10,6 +10,10 @@ const { pathToFileURL } = require('node:url');
 const USAGE = `webshot: load a page in headless Chromium; screenshot, eval JS, report errors.
 
 usage: webshot URL [OUT.png] [options]
+       webshot --attach PORT [--match TEXT] [OUT.png] [options]
+  --attach PORT     use a page of a running browser or Electron app that was started with
+                    --remote-debugging-port=PORT, as it is: nothing is loaded, resized or closed
+  --match TEXT      the page whose URL or title holds TEXT (default: the first page)
   --size WxH        viewport (default 1440x900, --mobile 390x844)
   --full            capture the whole page, not just the viewport
   --mobile          phone: 390x844 at 3x, mobile user agent, touch
@@ -34,6 +38,7 @@ let proc;
 let profile;
 let receive; // takes each DevTools message
 let done = false;
+let targetId;
 let step = 'starting the browser';
 
 // Page text must not drive the terminal (OSC 52 sets the clipboard in tmux): control characters print as symbols.
@@ -63,12 +68,19 @@ function parseArgs(argv) {
             o.size = /^(\d+)x(\d+)$/.exec(val())?.slice(1).map(Number) ?? usage('--size needs WxH');
         else if (a === '--eval') o.eval = val();
         else if (a === '--timeout') o.timeout = num();
+        else if (a === '--attach') o.attach = num();
+        else if (a === '--match') o.match = val();
         else if (a === '--wait') o.steps.push([a, num()]);
         else if (a === '--wait-for' || a === '--click') o.steps.push([a, val()]);
         else if (a === '--type') o.steps.push([a, val(), val()]);
         else if (a.startsWith('-')) usage(`unknown option ${a}`);
         else o.pos.push(a);
     }
+    if (o.attach) {
+        if (o.pos.length > 1) usage('--attach takes no URL, only [OUT.png]');
+        if (o.size || o.mobile || o.dark) usage('--size, --mobile and --dark would change the running app');
+        o.pos.unshift(null);
+    } else if (o.match) usage('--match needs --attach');
     if (o.pos.length < 1 || o.pos.length > 2) usage('expected URL [OUT.png]');
     return o;
 }
@@ -169,16 +181,47 @@ function launch(browser, sandbox) {
     });
 }
 
+// A page of a running app over its debugging port. Resolves to the function that sends one message.
+async function attach(port, match) {
+    step = `connecting to port ${port}`;
+    if (typeof WebSocket === 'undefined') throw new Error('--attach needs Node 22 or newer');
+    const list = await fetch(`http://127.0.0.1:${port}/json/list`).then(
+        (r) => r.json(),
+        () => Promise.reject(new Error(`nothing answers DevTools requests on 127.0.0.1:${port}`))
+    );
+    const pages = list.filter((t) => t.type === 'page' && t.webSocketDebuggerUrl);
+    const page = pages.find((t) => !match || t.url.includes(match) || t.title.includes(match));
+    if (!page) {
+        const open = pages.map((t) => `\n  ${t.title.slice(0, 60)}  ${t.url.slice(0, 120)}`).join('') || ' none';
+        throw new Error(`no page ${match ? `matches ${JSON.stringify(match)}` : 'is open'}; open pages:${open}`);
+    }
+    report.url = page.url;
+    targetId = page.id;
+    const ws = new WebSocket(page.webSocketDebuggerUrl);
+    await new Promise((resolve, reject) => {
+        ws.onopen = resolve;
+        ws.onerror = () => reject(new Error(`the app refused the connection to ${page.url}`));
+    });
+    ws.onmessage = (m) => receive(JSON.parse(m.data));
+    ws.onclose = () => finish(3, `the app closed the DevTools connection while ${step}`);
+    return (m) => ws.send(m);
+}
+
 async function main() {
     const o = parseArgs(process.argv.slice(2));
     setTimeout(() => finish(3, `timed out after ${o.timeout}s while ${step}`), o.timeout * 1000);
-    const browser = findBrowser();
-    await launch(browser, true).catch((e) => {
-        if (!e.sandbox) throw e;
-        say("webshot: warning: Chromium's sandbox cannot start here, so this page runs without it");
-        fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5 });
-        return launch(browser, false);
-    });
+    let write;
+    if (o.attach) write = await attach(o.attach, o.match);
+    else {
+        const browser = findBrowser();
+        await launch(browser, true).catch((e) => {
+            if (!e.sandbox) throw e;
+            say("webshot: warning: Chromium's sandbox cannot start here, so this page runs without it");
+            fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5 });
+            return launch(browser, false);
+        });
+        write = (m) => proc.stdio[3].write(`${m}\0`);
+    }
 
     const pending = new Map();
     const handlers = {};
@@ -187,7 +230,7 @@ async function main() {
     const send = (method, params = {}) =>
         new Promise((resolve, reject) => {
             pending.set(++nextId, { resolve, reject, method });
-            proc.stdio[3].write(`${JSON.stringify({ id: nextId, method, params, sessionId })}\0`);
+            write(JSON.stringify({ id: nextId, method, params, sessionId }));
         });
     receive = (m) => {
         const p = pending.get(m.id);
@@ -196,11 +239,13 @@ async function main() {
         if (m.error) p.reject(new Error(`${p.method}: ${m.error.message}`));
         else p.resolve(m.result);
     };
-    proc.stdio[4].on('close', () => finish(3, `browser closed the DevTools connection while ${step}`));
-
-    const { targetId } = await send('Target.createTarget', { url: 'about:blank' });
-    const { userAgent } = await send('Browser.getVersion');
-    ({ sessionId } = await send('Target.attachToTarget', { targetId, flatten: true }));
+    let userAgent;
+    if (!o.attach) {
+        proc.stdio[4].on('close', () => finish(3, `browser closed the DevTools connection while ${step}`));
+        ({ targetId } = await send('Target.createTarget', { url: 'about:blank' }));
+        ({ userAgent } = await send('Browser.getVersion'));
+        ({ sessionId } = await send('Target.attachToTarget', { targetId, flatten: true }));
+    }
     let loading = false;
     const mainFrame = (fn) => (p) => p.frameId === targetId && fn(p);
     Object.assign(handlers, {
@@ -227,30 +272,31 @@ async function main() {
         'Page.frameStoppedLoading': mainFrame(() => (loading = false))
     });
     await Promise.all(['Page', 'Runtime', 'Log', 'Network'].map((d) => send(`${d}.enable`)));
+    if (!o.attach) {
+        const [width, height] = o.size ?? (o.mobile ? [390, 844] : [1440, 900]);
+        await send('Emulation.setDeviceMetricsOverride', {
+            width,
+            height,
+            deviceScaleFactor: o.mobile ? 3 : 1,
+            mobile: o.mobile
+        });
+        if (o.mobile) {
+            // Derived from the real UA so the Chrome version always matches the browser.
+            const ua = userAgent.replace(/\(.*?\)/, '(Linux; Android 10; K)').replace('HeadlessChrome', 'Chrome');
+            await send('Emulation.setUserAgentOverride', { userAgent: ua.replace(/Safari\/\S+$/, 'Mobile $&') });
+            await send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
+        }
+        if (o.dark)
+            await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'dark' }] });
 
-    const [width, height] = o.size ?? (o.mobile ? [390, 844] : [1440, 900]);
-    await send('Emulation.setDeviceMetricsOverride', {
-        width,
-        height,
-        deviceScaleFactor: o.mobile ? 3 : 1,
-        mobile: o.mobile
-    });
-    if (o.mobile) {
-        // Derived from the real UA so the Chrome version always matches the browser.
-        const ua = userAgent.replace(/\(.*?\)/, '(Linux; Android 10; K)').replace('HeadlessChrome', 'Chrome');
-        await send('Emulation.setUserAgentOverride', { userAgent: ua.replace(/Safari\/\S+$/, 'Mobile $&') });
-        await send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
+        const url = toUrl(o.pos[0]);
+        report.url = url;
+        step = `loading ${url}`;
+        loading = true;
+        const nav = await send('Page.navigate', { url });
+        if (nav.errorText) return finish(1, `${url}: ${nav.errorText}`);
+        while (loading) await sleep(50);
     }
-    if (o.dark)
-        await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'dark' }] });
-
-    const url = toUrl(o.pos[0]);
-    report.url = url;
-    step = `loading ${url}`;
-    loading = true;
-    const nav = await send('Page.navigate', { url });
-    if (nav.errorText) return finish(1, `${url}: ${nav.errorText}`);
-    while (loading) await sleep(50);
 
     const evaluate = async (expression) => {
         const r = await send('Runtime.evaluate', {

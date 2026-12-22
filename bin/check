@@ -125,7 +125,7 @@ def plan():
 			steps.append(step('basedpyright', []))
 		if pytest_ready(pyproject):
 			steps.append(step('python3', ['-m', 'pytest', '-q'], 'test', name='pytest -q'))
-		elif os.path.isdir('tests'):
+		elif glob.glob('tests/**/test*.py', recursive=True):  # unittest fails when it finds none
 			steps.append(step('python3', ['-m', 'unittest', 'discover', '-s', 'tests'], 'test'))
 	pkg = load('package.json', json.load)
 	if pkg:

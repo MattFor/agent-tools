@@ -1,13 +1,16 @@
 import contextlib
 import functools
+import glob
 import http.server
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 
 BIN = os.path.join(os.path.dirname(__file__), '..', 'bin', 'webshot')
@@ -95,6 +98,62 @@ class Webshot(unittest.TestCase):
 		r = self.run_webshot(self.url, '--type', '#i', 'new', '--click', '#b', '--eval', '[b.textContent, i.value]')
 		self.assertEqual(r.returncode, 0, r.stderr)
 		self.assertEqual(json.loads(r.stdout), ['clicked', 'new'])
+
+	def test_attach_leaves_the_running_app_as_it_is(self):
+		browser = next(
+			(
+				p
+				for p in (
+					*glob.glob(
+						os.path.expanduser('~/.cache/ms-playwright/chromium_headless_shell-*/*/chrome-headless-shell')
+					),
+					shutil.which('chromium'),
+					shutil.which('google-chrome'),
+				)
+				if p
+			),
+			None,
+		)
+		if not browser:
+			self.skipTest('no browser to attach to')
+		profile = tempfile.mkdtemp(dir='/tmp')
+		app = subprocess.Popen(
+			[
+				browser,
+				'--headless',
+				'--no-sandbox',
+				'--remote-debugging-port=0',
+				f'--user-data-dir={profile}',
+				self.url,
+			],
+			stdout=subprocess.DEVNULL,
+			stderr=subprocess.PIPE,
+			text=True,
+		)
+		try:
+			assert app.stderr
+			port = next(m[1] for line in app.stderr if (m := re.search(r'listening on ws://127\.0\.0\.1:(\d+)/', line)))
+			for _ in range(50):
+				r = self.run_webshot('--attach', port, '--match', self.url, '--type', '#i', 'kept')
+				if r.returncode == 0:
+					break
+				time.sleep(0.1)
+			out = os.path.join(self.d, 'attached.png')
+			r = self.run_webshot('--attach', port, out, '--eval', 'i.value')
+			self.assertEqual((r.returncode, json.loads(r.stdout or 'null')), (0, 'kept'), r.stderr)
+			self.assertGreater(png_size(out)[0], 0)
+			r = self.run_webshot('--attach', port, '--match', 'elsewhere')
+			self.assertEqual(r.returncode, 3)
+			self.assertIn('open pages:', r.stderr)
+			self.assertIsNone(app.poll(), 'the app still runs')
+		finally:
+			app.terminate()
+			app.communicate(timeout=20)
+			shutil.rmtree(profile, ignore_errors=True)
+		r = self.run_webshot('--attach', port)
+		self.assertIn('nothing answers DevTools requests', r.stderr)
+		for bad in (['--attach', port, self.url, 'x.png'], ['--attach', port, '--dark'], [self.url, '--match', 'x']):
+			self.assertEqual(self.run_webshot(*bad).returncode, 2, bad)
 
 	def test_failures(self):
 		r = self.run_webshot(self.url + 'missing')

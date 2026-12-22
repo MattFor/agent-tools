@@ -98,6 +98,23 @@ class Reclaim(unittest.TestCase):
 			self.assertIn('review', items[f'.cache/{name}']['hint'])
 		self.assertEqual(items['.cache/foo']['hint'], 'rm -rf')
 
+	def test_data_in_a_cache_and_an_installed_command_are_for_review(self):
+		blob(self.p('.cache/dumps/db.sql.gz'), 90 * K)
+		os.makedirs(self.p('bin'))
+		os.symlink(self.p('proj/target/debug/big'), self.p('bin/big'))
+		env = {**os.environ, 'HOME': self.d, 'PATH': f'{self.p("bin")}:{os.environ["PATH"]}'}
+		r = subprocess.run(
+			[sys.executable, BIN, '--json', '--min', '1K', '-n', '99'],
+			env=env,
+			check=True,
+			capture_output=True,
+			text=True,
+		)
+		hints = {os.path.relpath(i['path'], self.d): i['hint'] for i in json.loads(r.stdout)}
+		self.assertEqual(hints['.cache/dumps'], 'review: it holds db.sql.gz')
+		self.assertEqual(hints['.cache/foo'], 'rm -rf')
+		self.assertEqual(hints['proj/target'], 'in use: the command big runs from it')
+
 	def test_sizes_sorted_hard_links_once_and_symlinks_ignored(self):
 		items = self.items(self.d, '--min', '1K')
 		sizes = [i['size'] for i in items]

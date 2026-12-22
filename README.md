@@ -5,7 +5,7 @@
 
 Shortcut CLIs for coding agents, built from what agents kept re-writing in 110,000 real tool calls.
 
-![A terminal session: check runs ruff and the unit tests with one line each, subst shows the diff of a SEARCH/REPLACE edit, waitfor reports a server answering, and jshape prints the structure of a package.json](docs/images/session.png)
+![Four terminals: check, waitfor and webshot test a small service, subst shows and applies an edit, jshape prints the structure of a JSON file, and transcript and reclaim search old sessions and disk space](docs/images/showcase.png)
 
 ## Features
 
@@ -13,6 +13,7 @@ Shortcut CLIs for coding agents, built from what agents kept re-writing in 110,0
 - **Safe edits from the shell**: `subst` takes SEARCH/REPLACE blocks for several files on stdin, and writes nothing when one block fails.
 - **Waits and remote runs in one line**: `waitfor` waits for a URL, port, log line or GitHub Actions run. `on` runs commands and copies files on your other machines.
 - **Screens**: `tui`, `xlab`, `webshot` and `droid` drive a terminal app, an X11 app, a web page or an Android phone, and print or capture what it shows.
+- **Clean test homes**: `tmphome` runs a command with a throwaway home folder, so a test cannot touch your settings, keys or caches.
 - **Whole-repo checks**: `check` finds the toolchains of a repo and runs their format, lint and test steps, one line for each.
 - **Everyday lookups**: past agent sessions, disk space, crash causes, Dependabot pull requests, mirrors, usage limits, JSON, Markdown and notebooks. See [all tools](docs/tools.md).
 

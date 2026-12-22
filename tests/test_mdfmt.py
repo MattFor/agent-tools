@@ -226,5 +226,17 @@ class Mdfmt(unittest.TestCase):
 			self.assertEqual(f.read(), TABLE_IN, 'a read tool must not reformat')
 
 
+class WideRow(unittest.TestCase):
+	def test_a_row_with_more_cells_than_the_header_stays(self):
+		with tempfile.TemporaryDirectory() as d:
+			p = os.path.join(d, 'a.md')
+			text = '| a | b |\n|---|---|\n| `x | y` | z |\n'
+			with open(p, 'w') as f:
+				f.write(text)
+			subprocess.run([sys.executable, BIN, p], check=True, capture_output=True)
+			with open(p) as f:
+				self.assertEqual(f.read(), text)
+
+
 if __name__ == '__main__':
 	unittest.main()
