@@ -1016,7 +1016,8 @@ def outline(a, paths):
 			while size(out) > a.chars and deepest >= 0:
 				out, note = tree(0, deepest), f'only the names, {deepest} folder levels deep'
 				deepest -= 1
-		notes.append(f'! {note}: -c {size(full)} shows everything')
+		more = 'them' if note == 'without the comments' else 'line numbers and comments'
+		notes.append(f'! {note}: use -c {size(full)} or a smaller folder to see {more}')
 		if size(out) > a.chars:
 			some = fit(out, a.chars)[0]
 			notes.append(f'! {len(out) - len(some)} more lines are left out')

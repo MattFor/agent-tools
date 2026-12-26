@@ -3,7 +3,7 @@
 Use these instead of writing the same heredoc, loop or ssh line again. Each has `-h`.
 
 - **Search and read in one call**: `seek TERM [TERM|PATH]…` prints each match inside its function or section, `seek -d
-  NAME` whole definitions, `seek -o FILE|DIR` an outline (`--depth N`: a tree). Not `grep`, then `sed -n`. Put every
+  NAME` whole definitions, `seek -o FILE|DIR` an outline with comments (`--depth N`: a tree). Not `grep`, then `sed -n`. Put every
   question in one call. A longer search goes to `scout` (small model).
 - **Edit files from the shell** (several hunks or files, or over ssh): `subst [-b DIR] [FILE]` reads
   `<<<<<<< SEARCH` / `=======` / `>>>>>>> REPLACE` blocks on stdin; a path line above a block picks the

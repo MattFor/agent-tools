@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- A `seek -o` outline that is cut to names says how to see the line numbers and comments: a larger `-c` or a smaller folder.
+
 ## [1.3.0] - 12:44 CET 26-12-2026
 
 ### Added
