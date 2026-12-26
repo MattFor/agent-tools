@@ -3,8 +3,8 @@
 Use these instead of writing the same heredoc, loop or ssh line again. Each has `-h`.
 
 - **Search and read in one call**: `seek TERM [TERM|PATH]…` prints each match inside its function or section, `seek -d
-  NAME` whole definitions, `seek -o FILE|DIR` an outline with comments (`--depth N`: a tree). Not `grep`, then `sed -n`. Put every
-  question in one call. A longer search goes to `scout` (small model).
+  NAME` whole definitions, `seek -o FILE|DIR` an outline with comments (`--depth N`: a tree). Use it wherever you would
+  type `grep` or `sed -n` on files. Put every question in one call. A longer search goes to `scout` (small model).
 - **Edit files from the shell** (several hunks or files, or over ssh): `subst [-b DIR] [FILE]` reads
   `<<<<<<< SEARCH` / `=======` / `>>>>>>> REPLACE` blocks on stdin; a path line above a block picks the
   file for it and the blocks after it. SEARCH is exact text and must match once (`-a`: every match), so no
@@ -27,7 +27,7 @@ Use these instead of writing the same heredoc, loop or ssh line again. Each has 
   with `xlab -d :0 input --when-idle 60 …` (waits for an idle user).
 - **Android phones and emulators**: `droid devices | sh CMD | shot out.png | ui [REGEX] | tap X Y | tap --text REGEX |
   key BACK | type TEXT | start|stop PKG | install APK… | log PKG [--fatal]`, more in `-h`. Not a hand-typed
-  `adb … shell` line.
+  `adb` line. Saves, signing, OBB: skill `android-device`.
 - **Web pages**: `webshot URL out.png [--size WxH] [--full] [--mobile] [--dark] [--wait-for CSS] [--click CSS]`,
   `webshot URL --eval 'JS'`; always reports status, console errors and page exceptions. `webshot --attach PORT
   [--match TEXT]` does the same in a running Electron app or browser.

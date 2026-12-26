@@ -229,7 +229,10 @@ def main():
 		texts[path] = text.replace(old, new)
 		counts[path] = counts.get(path, 0) + n
 	if errors:
-		sys.exit('\n'.join(errors) + '\nsubst: nothing written')
+		sys.exit(
+			'\n'.join(errors)
+			+ '\nsubst: nothing written. The later commands of this call run all the same, on the old text.'
+		)
 	for path, text in texts.items():
 		if path.lower().endswith(('.md', '.markdown')) and text != orig[path]:
 			texts[path] = markdown(orig[path], text)
