@@ -1,7 +1,23 @@
 #!/bin/sh
 # Links every tool in bin/ into ~/.local/bin (or the folder given), so a git pull updates them.
+# --agents links the scout subagent into each coding agent that has a folder in the home folder.
 set -eu
 cd "$(dirname "$0")"
+if [ "${1:-}" = --agents ]; then
+    for f in agents/*/agents/* agents/*/*/agents/*; do
+        rel=${f#agents/}
+        dest=$HOME/.$rel
+        [ -d "$HOME/.${rel%%/*}" ] || continue
+        if [ -e "$dest" ] && [ ! -L "$dest" ]; then
+            echo "left alone: $dest is not a link"
+            continue
+        fi
+        mkdir -p "${dest%/*}"
+        ln -sfn "$PWD/$f" "$dest"
+        echo "linked: $dest"
+    done
+    exit 0
+fi
 dest=${1:-$HOME/.local/bin}
 mkdir -p "$dest"
 n=0
@@ -11,3 +27,4 @@ for f in bin/*; do
 done
 echo "Linked $n tools into $dest."
 echo "Add agent-instructions.md to your agent's instructions (CLAUDE.md, AGENTS.md, copilot-instructions.md)."
+echo "Run '$0 --agents' to add the scout subagent to your agents."

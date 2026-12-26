@@ -5,6 +5,7 @@ Every tool prints its usage with `-h`. [`agent-instructions.md`](../agent-instru
 | Tool            | Replaces                                                                                                                                                                                                                      |
 |-----------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `subst`         | Python `read / assert count == 1 / replace / write` heredocs: SEARCH/REPLACE blocks on stdin, several files per call, a `...` line for a long range, all-or-nothing, usable over ssh.                                         |
+| `seek`          | `grep -n`, then `sed -n` around each hit, then the whole file: prints matches inside their function, class or section, whole definitions (`-d`) and outlines (`-o`), within an output budget.                                 |
 | `transcript`    | Ad-hoc parsing of Claude Code, Codex, Copilot, Antigravity, Cursor and Vibe CLI session logs: find, list, show, recover tool calls.                                                                                           |
 | `on`            | Hand-typed ssh lines to your other machines: run, copy with hash check, run everywhere, borrow the desktop session.                                                                                                           |
 | `waitfor`       | `until …; do sleep` loops: HTTP, port, process, log line, file, GitHub Actions run, Claude Code background task, any command or shell string.                                                                                 |
@@ -25,9 +26,26 @@ Every tool prints its usage with `-h`. [`agent-instructions.md`](../agent-instru
 
 ## Requirements
 
-Python 3.11+ (stdlib only). Per tool: `on` needs ssh; `tui` needs tmux; `xlab` needs Xvfb, xdotool,
+Python 3.11+ (stdlib only). Per tool: `seek` needs ripgrep; `on` needs ssh; `tui` needs tmux; `xlab` needs Xvfb, xdotool,
 xwininfo, ImageMagick and optionally xfwm4 and pactl; `droid` needs adb (Android platform-tools); `webshot` needs Node 22+ and a Chromium (Playwright's
 `chrome-headless-shell`, `chromium` or `google-chrome`); `waitfor ci` and `gh-dependabot` need `gh`; `forge-diff` needs `gh` and `tea` or a `CODEBERG_TOKEN`; `postmortem` needs GNU find and reads disk health with `nvme-cli` as root; `claude-usage` needs a Claude Code login (`~/.claude/.credentials.json`).
+
+## The `scout` subagent
+
+Each request of an agent sends its whole context again, so a search of ten steps in a long session costs ten times that context. `scout` does the search in a small context on a small model and returns only the answer. `./install --agents` links its definition into the home folder of each agent that is set up:
+
+| Agent           | File                               | Model                    |
+|-----------------|------------------------------------|--------------------------|
+| Claude Code     | `~/.claude/agents/scout.md`        | `haiku`                  |
+| Codex           | `~/.codex/agents/scout.toml`       | `gpt-6-luna`             |
+| Copilot CLI     | `~/.copilot/agents/scout.agent.md` | `claude-haiku-5.5`       |
+| Cursor CLI/Grok | `~/.grok/agents/scout.md`          | `composer-2.5`           |
+| Antigravity     | `~/.gemini/config/agents/scout.md` | `flash`                  |
+| Vibe            | `~/.vibe/agents/scout.toml`        | the model of the session |
+
+In a test with four questions on real repositories, a scout on Haiku cost 0.1 to 0.7 cents for each question, and one on Sonnet 3 to 17 cents. Haiku was right on lookups in a few files. It missed half of a trace through several crates, and Sonnet found all of it. For such a trace, start `scout` on a mid-size model.
+
+`scout` has no edit tools where the agent supports a tool list. It still has a shell, so only its instructions keep it from changing files with a command. Codex always gives a subagent the permissions of the session.
 
 ## Hosts for `on`
 

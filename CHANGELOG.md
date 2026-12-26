@@ -4,6 +4,8 @@
 
 ### Added
 
+- `seek` finds and reads code in one call. It prints each match inside its function, class or section, and `seek -d` prints whole definitions. `seek -o` prints an outline of files.
+- `scout` is a read-only search subagent for Claude Code, Codex, Copilot CLI, Grok, Antigravity and Vibe. It runs on a small model where the agent has one. `./install --agents` links it.
 - `tmphome` runs a command with a throwaway home: new XDG folders, GnuPG home, runtime folder and temp folder, removed at the end.
 - `webshot --attach PORT` works in a page of a running browser or Electron app.
 - `waitfor task ID` waits for a background task of Claude Code. `--tail N` prints the last lines of a log, file or task.

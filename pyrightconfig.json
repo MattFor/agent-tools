@@ -11,6 +11,7 @@
     "bin/on",
     "bin/postmortem",
     "bin/reclaim",
+    "bin/seek",
     "bin/subst",
     "bin/transcript",
     "bin/tui",

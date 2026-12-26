@@ -1,0 +1,340 @@
+#!/usr/bin/env python3
+"""seek: search and read in one call: every match printed inside the function, class or section that holds it.
+
+	seek TERM [TERM|PATH]...           matches of all TERMs, best blocks first (here when no PATH is given)
+	seek -d NAME [NAME|PATH]...        only where NAME is defined, with the whole body
+	seek -o FILE|DIR...                outline: the definitions of each file with their line ranges
+
+A TERM is a ripgrep regex. The first argument is a TERM; a later one that exists as a file or folder is a PATH
+(-e TERM: always a TERM). Give every question at once: a block that matches more TERMs comes first. `12:` marks a
+matching line, `12 ` the code around it. A short block is printed whole, a long one as its first line and the matches.
+A TERM without a match is tried again in any case and word style (fooBar, foo_bar, foo-bar), then in hidden and
+ignored files; the output says so. Output stops at -c characters and then lists the lines it left out.
+Files over 20 MB are skipped. Exit code: 0 found, 1 nothing found, 2 error.
+"""
+
+import argparse
+import os
+import re
+import subprocess
+import sys
+
+CONTROL = re.compile(r'[\x00-\x08\x0b-\x1f\x7f-\x9f]')
+WIDTH = 220
+MAX_FILES = 200
+MAX_BYTES = 20_000_000
+SKIP = {'if', 'for', 'while', 'switch', 'catch', 'return', 'else', 'elif', 'do', 'with', 'match', 'loop', 'when'}
+WORDS = (
+	r'(?:def|class|fn|func|function|struct|enum|union|trait|impl|interface|namespace|mod|module|type|macro_rules!'
+	r'|object|record|protocol|extension|sub|proc|fun|test|describe)'
+)
+MODS = (
+	r'(?:(?:export|default|pub(?:\([^)]*\))?|public|private|protected|internal|static|final|abstract|async|unsafe'
+	r'|const|override|virtual|sealed|partial|extern(?:\s+"[^"]*")?|inline|local|declare|open|data|suspend)\s+)*'
+)
+DEFINITION = re.compile(
+	rf'^\s*{MODS}{WORDS}\b\*?(?:<[^>]*>)?[\s(]+(?:\([^)]*\)\s*)?["\']?(?P<a>[\w$.:]+)'
+	r'|^\s*(?:export\s+)?(?:const|let|var|local|static)?\s*(?P<b>[\w$.]+)\s*[:=]\s*(?:async\s*)?'
+	r'(?:function\b|\([^)]*\)\s*(?::[^=]+)?=>|\w+\s*=>|lambda\b)'
+	r'|^\s*(?P<c>[\w.:-]+)\s*\(\)\s*\{'
+	r'|^\s*(?:[\w$<>\[\],.*&:~]+\s+)+[*&]*(?P<d>[\w$:~]+)\s*\([^;=]*(?:\{\s*(?:\}|.*[^;])?|\)\s*(?:const|override|noexcept|throws [\w., ]+)?|,)$'
+	r'|^\s*(?:async\s+|static\s+|get\s+|set\s+|#)*(?P<e>[\w$]+)\s*\([^;=]*\)\s*(?::[^{;]+)?\{$'
+)
+HEADING = re.compile(r'(#{1,6})\s+(.*)')
+TABLE = re.compile(r'\s*\[+([^\]]+)\]+\s*$')
+CPP = re.compile(r'#\s*(?:if|ifdef|ifndef|else|elif|endif|define|undef|include|pragma)\b')
+
+
+class Text:
+	"""One file: its lines and the blocks (first line, last line, name) in it, all 0-based."""
+
+	def __init__(self, path):
+		with open(path, encoding='utf-8', errors='replace') as f:
+			self.lines = f.read().split('\n')
+		if self.lines and not self.lines[-1]:
+			self.lines.pop()
+		ext = os.path.splitext(path)[1].lower()
+		self.blocks = (
+			self.sections() if ext in ('.md', '.markdown') else self.tables() if ext == '.toml' else self.code()
+		)
+
+	def sections(self):
+		heads, fence = [], ''
+		for i, line in enumerate(self.lines):
+			mark = line.lstrip()[:3]
+			if mark in ('```', '~~~') and (not fence or fence == mark):
+				fence = '' if fence else mark
+			elif not fence and (m := HEADING.match(line)):
+				heads.append((i, len(m[1]), m[2]))
+		ends = [
+			next((j for j, d, _ in heads[n + 1 :] if d <= depth), len(self.lines))
+			for n, (_, depth, _) in enumerate(heads)
+		]
+		return [(i, end - 1, name) for (i, _, name), end in zip(heads, ends, strict=True)]
+
+	def tables(self):
+		heads = [(i, m[1]) for i, line in enumerate(self.lines) if (m := TABLE.match(line))]
+		ends = [i for i, _ in heads[1:]] + [len(self.lines)]
+		return [(i, end - 1, name) for (i, name), end in zip(heads, ends, strict=True)]
+
+	def code(self):
+		return [(i, self.end(i), name) for i, line in enumerate(self.lines) if (name := defined(line))]
+
+	def end(self, start):
+		"""Last line of the block that starts here: the next line that is not deeper ends it."""
+		depth, last = indent(self.lines[start]), start
+		if self.lines[start].rstrip().endswith((';', '}')):
+			return start
+		for i in range(start + 1, len(self.lines)):
+			line = self.lines[i]
+			text = line.strip()
+			if not text or CPP.match(line):
+				continue
+			if indent(line) > depth:
+				last = i
+			elif text[0] in '{)]' and not text.endswith((';', ',')):
+				last = i
+				if text.endswith('}') and text[0] == '{':
+					break
+			else:
+				return i if text[0] in '})]' or re.match(r'(?:end|fi|done|esac)\b', text) else last
+		return last
+
+	def around(self, i):
+		"""The innermost block that holds line i, or None."""
+		return max((b for b in self.blocks if b[0] <= i <= b[1]), default=None, key=lambda b: (b[0], -b[1]))
+
+
+def defined(line):
+	"""The name that this line of code defines, or ''."""
+	if len(line) > 400 or not (m := DEFINITION.match(line)):
+		return ''
+	name = next(g for g in m.groups() if g)
+	return '' if name in SKIP or line.split(None, 1)[0] in SKIP else name
+
+
+def indent(line):
+	return len(line) - len(line.lstrip())
+
+
+def loose(term):
+	"""The same words joined in any way; a TERM that is not a plain name stays as it is."""
+	term = term.replace('\\|', '|')
+	if not re.fullmatch(r'[\w| -]+', term):
+		return term
+	words = [re.findall(r'[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+|[^\W\da-zA-Z_]+', t) for t in term.split('|')]
+	return '|'.join(r'[\s_-]?'.join(w) for w in words if w) or term
+
+
+def rg(term, paths, *flags):
+	"""{path: {0-based line: is it a definition}} and an error text."""
+	cmd = ['rg', '-n', '-0', '-H', '--no-heading', '--no-config', '--color=never', '-M400', '--max-filesize=20M']
+	try:
+		r = subprocess.run([*cmd, *flags, '-e', term, '--', *paths], capture_output=True, timeout=30, check=False)
+	except FileNotFoundError:
+		sys.exit('seek: needs ripgrep (rg)')
+	except subprocess.TimeoutExpired:
+		return {}, 'stopped after 30 s: name a smaller folder'
+	hits = {}
+	for path, line, text in re.findall(rb'([^\0\n]+)\0(\d+):(.*)', r.stdout):
+		hits.setdefault(os.fsdecode(path), {})[int(line) - 1] = bool(defined(text.decode(errors='replace')))
+	error = os.fsdecode(r.stderr).strip()
+	return hits, error if r.returncode == 2 and not hits else ''
+
+
+def search(term, paths, notes, a):
+	"""The hits of one TERM, with a note for each looser way it was searched."""
+	flags = [f'--glob={g}' for g in a.glob] + ['-i'] * a.ignore_case
+
+	def run(t, *more):
+		return rg(rf'\b(?:{t})\b' if a.definition else t, paths, *flags, *more)
+
+	hits, error = run(term)
+	if 'regex parse error' in error:
+		notes.append(f'{term!r} is not a valid regex: searched as plain text')
+		term = re.sub(r'([][(){}.*+?^$|\\])', r'\\\1', term)
+		hits, error = run(term)
+	if not hits and not error:
+		hits, error = run(loose(term), '-i')
+		if hits:
+			notes.append(f'{term!r}: no exact match, these match /{loose(term)}/ in any case')
+	if not hits and not error and not any(os.path.realpath(p) in ('/', os.path.expanduser('~')) for p in paths):
+		hits, error = run(term, '-uu', '--glob=!.git')
+		if hits:
+			notes.append(f'{term!r}: only in hidden or ignored files')
+	if error:
+		notes.append(f'{term!r}: {error.splitlines()[-1]}')
+	elif not hits:
+		notes.append(f'{term!r}: no match')
+	return hits
+
+
+def cut(line, terms):
+	"""A line of at most WIDTH characters, around the first match when it is longer."""
+	line = CONTROL.sub('\N{REPLACEMENT CHARACTER}', line.expandtabs(4))
+	if len(line) <= WIDTH:
+		return line
+	at = 0
+	for t in terms:
+		try:
+			if m := re.search(t, line, re.IGNORECASE):
+				at = max(0, m.start() - WIDTH // 3)
+				break
+		except re.error:
+			continue
+	return ('…' if at else '') + line[at : at + WIDTH] + ('…' if at + WIDTH < len(line) else '')
+
+
+def spans(text, block, hits, limit, around):
+	"""The line ranges to print for the hits of one block: all of a short block, else its first line and the hits."""
+	if block and block[1] - block[0] < limit:
+		return [block[:2]]
+	first, end = block[:2] if block else (0, len(text.lines) - 1)
+	out = [(first, first)] if block else []
+	for h in sorted(hits):
+		x, y = max(first, h - around), min(end, h + around)
+		if out and x <= out[-1][1] + 2:
+			out[-1] = (out[-1][0], max(y, out[-1][1]))
+		else:
+			out.append((x, y))
+	return out
+
+
+def collect(files, a, notes):
+	"""One entry for each block with hits: (rank, path, text, block, lines)."""
+	out = []
+	for path, hits in files:
+		try:
+			text = Text(path)
+		except OSError as e:
+			notes.append(f'{path}: {e.strerror}')
+			continue
+		groups = {}
+		for i in sorted(h for h in hits if h < len(text.lines)):
+			block = text.around(i)
+			if not a.definition or (block and block[0] == i):
+				groups.setdefault(block or (i // 40, -1, ''), []).append(i)
+		ranked = []
+		for block, lines in groups.items():
+			found = set().union(*(hits[i] for i in lines))
+			ranked.append(((block[0] not in lines, -len(found), -min(len(lines), 5)), block, lines))
+		for n, (rank, block, lines) in enumerate(sorted(ranked, key=lambda b: b[0])):
+			# From the fourth on, the blocks of one file go behind the first ones of the others.
+			out.append(((*rank[:2], n // 3, rank[2], path), path, text, block if block[1] >= 0 else None, lines))
+	return sorted(out, key=lambda b: b[0])
+
+
+def find(a, terms, paths):
+	"""Notes, {path: [(first line, printed lines)]} and {path: lines left out}."""
+	notes, files, defines = [], {}, set()
+	for t in terms:
+		for path, lines in search(t, paths, notes, a).items():
+			for i, is_def in lines.items():
+				files.setdefault(path, {}).setdefault(i, set()).add(t)
+				if is_def:
+					defines.add(path)
+	best = sorted(files.items(), key=lambda f: (f[0] not in defines, -len(set().union(*f[1].values())), f[0]))
+	shown, left, room = {}, {p: list(h) for p, h in best[MAX_FILES:] if not a.definition}, a.chars
+	blocks = collect(best[:MAX_FILES], a, notes)
+	few = len(blocks) <= 6
+	limit = a.lines or (200 if a.definition else 40 if few else 15)
+	for _, path, text, block, lines in blocks:
+		body = []
+		for x, y in spans(text, block, lines, limit, 3 if few else 1):
+			body += ['   …'] if body else []
+			for i in range(x, y + 1):
+				body.append(f'{i + 1:>4}{":" if i in lines else " "} {cut(text.lines[i], terms)}'.rstrip())
+		size = sum(len(x) + 1 for x in body)
+		if size > room and shown:
+			left.setdefault(path, []).extend(lines)
+			continue
+		room -= size
+		shown.setdefault(path, []).append((lines[0], body))
+	return notes, shown, left
+
+
+def outline(a, paths):
+	cmd = ['rg', '--files', '--no-config', '--max-filesize=20M', *(f'--glob={g}' for g in a.glob), '--', *paths]
+	names = sorted(os.fsdecode(subprocess.run(cmd, capture_output=True, check=False).stdout).splitlines())
+	room, left, shown = a.chars, 0, False
+	for path in names:
+		try:
+			text = Text(path)
+		except OSError:
+			continue
+		if not text.blocks and len(names) > 1:
+			continue
+		out = [f'== {os.path.normpath(path)} ({len(text.lines)} lines)']
+		for x, y, _ in text.blocks:
+			out.append(f'{x + 1:>4}-{y + 1:<4} {cut(text.lines[x], [])}')
+		room -= sum(len(x) + 1 for x in out)
+		if room < 0 and shown:
+			left += 1
+			continue
+		shown = True
+		yield from out
+	if left:
+		yield f'left out: {left} files (-c {a.chars * 4} shows more)'
+
+
+def main():
+	ap = argparse.ArgumentParser(
+		description=(__doc__ or '').split('\n')[0], formatter_class=argparse.RawDescriptionHelpFormatter
+	)
+	ap.epilog = (__doc__ or '').split('\n', 2)[2]
+	ap.add_argument('args', nargs='*', metavar='TERM|PATH')
+	ap.add_argument('-e', action='append', default=[], metavar='TERM', dest='terms')
+	ap.add_argument('-d', '--definition', action='store_true')
+	ap.add_argument('-o', '--outline', action='store_true')
+	ap.add_argument('-g', '--glob', action='append', default=[], help="only files like this: -g '*.py', -g '!tests'")
+	ap.add_argument('-i', '--ignore-case', action='store_true')
+	ap.add_argument('--lines', type=int, metavar='N', help='longest block printed whole (40, -d 200, many matches 15)')
+	ap.add_argument('-c', type=int, dest='chars', default=12000, metavar='CHARS', help='output budget (12000)')
+	a = ap.parse_intermixed_args()
+	args = a.args
+	terms = a.terms + ([] if a.outline or a.terms else args[:1])
+	rest = args if a.outline or a.terms else args[1:]
+	paths = [x for x in rest if os.path.exists(x)]
+	odd = [x for x in rest if not os.path.exists(x)]
+	if a.outline and odd:
+		ap.error(f'no such file: {odd[0]}')
+	if bad := [x for x in odd if '/' in x and re.fullmatch(r'[\w./~-]+', x)]:
+		ap.error(f'no such file: {bad[0]} (-e {bad[0]} searches for it)')
+	if big := [p for p in paths if os.path.isfile(p) and os.path.getsize(p) > MAX_BYTES]:
+		ap.error(f'{big[0]} is over 20 MB: use rg')
+	terms += odd
+	if not terms and not a.outline:
+		ap.error('give a TERM')
+	paths = paths or ['.']
+	out, found = [], True
+	if a.outline:
+		out = list(outline(a, paths))
+		found = bool(out)
+	else:
+		notes, shown, left = find(a, terms, paths)
+		found = bool(shown)
+		out += [f'! {n}' for n in notes]
+		if a.definition and not shown and not left:
+			out.append('! no definition found: seek without -d shows the uses')
+		for path, blocks in shown.items():
+			out.append(f'== {os.path.normpath(path)}')
+			for n, (_, body) in enumerate(sorted(blocks, key=lambda b: b[0])):
+				out += ['   …'] * bool(n) + body
+		if left:
+			out.append(f'left out ({sum(map(len, left.values()))} matches; -c {a.chars * 4} shows more):')
+			for path, lines in list(left.items())[:30]:
+				numbers = sorted(i + 1 for i in lines)
+				out.append(
+					f'  {os.path.normpath(path)}:{",".join(map(str, numbers[:12]))}{",…" if len(numbers) > 12 else ""}'
+				)
+			if len(left) > 30:
+				out.append(f'  … and {len(left) - 30} more files')
+	try:
+		print(CONTROL.sub('\N{REPLACEMENT CHARACTER}', '\n'.join(out)))
+	except BrokenPipeError:
+		sys.stderr.close()
+	sys.exit(0 if found else 1)
+
+
+if __name__ == '__main__':
+	main()
