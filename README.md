@@ -10,7 +10,7 @@ Shortcut CLIs for coding agents, built from what agents kept re-writing in 110,0
 ## Features
 
 - **Plain commands, plain text**: every tool prints short text and returns an exit code, so Claude Code, Codex, Copilot CLI, Cursor or a person can use them alike.
-- **Search and read in one call**: `seek` prints every match inside the function, class or section that holds it, and `seek -d` prints whole definitions.
+- **Search and read in one call**: `seek` prints every match inside the function, class or section that holds it, and `seek -d` prints whole definitions. `seek -o` lists what a file or project defines, with the comment of each function.
 - **A cheap searcher**: `scout` is a subagent for Claude Code, Codex, Copilot CLI, Grok, Antigravity and Vibe that searches on a small model and answers with `path:line`.
 - **Safe edits from the shell**: `subst` takes SEARCH/REPLACE blocks for several files on stdin, and writes nothing when one block fails.
 - **Waits and remote runs in one line**: `waitfor` waits for a URL, port, log line or GitHub Actions run. `on` runs commands and copies files on your other machines.
@@ -35,6 +35,7 @@ Then add `agent-instructions.md` to your agent's instructions: `@path/to/agent-i
 
 ```sh
 seek 'timeout|deadline' retry src           # matches of both terms, each in its function
+seek -o --depth 2 src                       # the project as a tree: files, functions, comments
 check                                       # format, lint and test the repo you are in
 waitfor -t 60 http localhost:8080           # until the server answers
 transcript find "database migration"        # search past agent sessions

@@ -3,60 +3,238 @@
 
 	seek TERM [TERM|PATH]...           matches of all TERMs, best blocks first (here when no PATH is given)
 	seek -d NAME [NAME|PATH]...        only where NAME is defined, with the whole body
-	seek -o FILE|DIR...                outline: the definitions of each file with their line ranges
+	seek -o FILE|DIR...                outline: the definitions of each file with line ranges and the comment above them
+	seek -o --depth N DIR              the same as a project tree: a folder N levels down is one line with its counts
 
 A TERM is a ripgrep regex. The first argument is a TERM; a later one that exists as a file or folder is a PATH
 (-e TERM: always a TERM). Give every question at once: a block that matches more TERMs comes first. `12:` marks a
 matching line, `12 ` the code around it. A short block is printed whole, a long one as its first line and the matches.
 A TERM without a match is tried again in any case and word style (fooBar, foo_bar, foo-bar), then in hidden and
-ignored files; the output says so. Output stops at -c characters and then lists the lines it left out.
+ignored files; the output says so. Output stops at -c characters and then lists the lines it left out. An outline
+that is longer gives only the names in each file, then only the folders.
 Files over 20 MB are skipped. Exit code: 0 found, 1 nothing found, 2 error.
 """
 
 import argparse
+import ast
+import bisect
+import itertools
 import os
 import re
 import subprocess
 import sys
+import warnings
 
 CONTROL = re.compile(r'[\x00-\x08\x0b-\x1f\x7f-\x9f]')
 WIDTH = 220
 MAX_FILES = 200
 MAX_BYTES = 20_000_000
-SKIP = {'if', 'for', 'while', 'switch', 'catch', 'return', 'else', 'elif', 'do', 'with', 'match', 'loop', 'when'}
+MAX_OUTLINE = 20_000
+LONG = 2000
+TOO_SLOW = 'stopped after 30 s: name a smaller folder'
+
+# fmt: off
+C_LIKE = {'.c', '.h', '.cc', '.cpp', '.cxx', '.hh', '.hpp', '.hxx', '.inl', '.ipp', '.tpp', '.m', '.mm', '.ino', '.cu'}
+SCRIPT = {'.js', '.mjs', '.cjs', '.jsx', '.ts', '.mts', '.cts', '.tsx', '.vue', '.svelte', '.html', '.astro'}
+# Languages where a keyword starts every definition.
+KEYWORD = {
+	'.rs', '.go', '.kt', '.kts', '.swift', '.rb', '.lua', '.php', '.scala', '.jl', '.ex', '.exs',
+	'.zig', '.nim', '.pl', '.pm', '.py', '.pyi', '.pyx', '.pxd', '.pxi', '.vim',
+}
+SHELL = {'.sh', '.bash', '.zsh', '.ksh'}
+NO_BRACES = {'.py', '.pyi', '.pyx', '.pxd', '.pxi', '.rb', '.lua', '.jl', '.ex', '.exs', '.nim', '.vim'}
+DATA = {
+	'.txt', '.log', '.csv', '.tsv', '.rst', '.json', '.jsonl', '.yaml', '.yml', '.svg', '.xml', '.ini', '.cfg', '.conf',
+	'.lock', '.diff', '.patch', '.css', '.less',
+}
+SHEBANG = re.compile(r'#!.*?\b(?:(python|pypy)|(bash|dash|zsh|ksh|sh)|(node|deno|bun)|(ruby)|(perl)|(lua))')
+SHEBANGS = ('.py', '.sh', '.js', '.rb', '.pl', '.lua')
+
+# Words that are never the name of a function, and words that only a call or a statement starts with.
+STATEMENT = {
+	'if', 'for', 'while', 'switch', 'catch', 'return', 'else', 'elif', 'elseif', 'elsif', 'do', 'foreach', 'synchronized',
+	'until', 'unless', 'try', 'sizeof', 'function', 'func', 'fn', 'async', 'noexcept', 'requires', 'decltype',
+}
+LEADING = {
+	'await', 'new', 'throw', 'yield', 'case', 'delete', 'assert', 'using', 'import', 'typedef', 'co_await', 'co_return',
+	'co_yield', 'lock', 'with', 'match', 'when', 'in', 'not', 'and', 'or', 'typeof', 'defined', 'echo', 'print', 'goto',
+}
+# fmt: on
+# The only words that start a definition in these languages.
+WORDS_IN = {
+	'.rs': {'fn', 'struct', 'enum', 'union', 'trait', 'impl', 'mod', 'type', 'macro_rules!'},
+	'.go': {'func', 'type'},
+	'.rb': {'def', 'class', 'module'},
+	'.pl': {'sub'},
+	'.pm': {'sub'},
+	'.lua': {'function'},
+}
+# Keywords that are common words in the code of other languages.
+ONLY = {
+	'actor': {'.swift'},
+	'typealias': {'.kt', '.kts', '.swift'},
+	'delegate': {'.cs'},
+	'mixin': {'.dart'},
+	'typedef': {'.dart'},
+	'given': {'.scala'},
+	'method': {'.nim'},
+	'iterator': {'.nim'},
+	'template': {'.nim'},
+	'macro': {'.nim', '.jl'},
+	'object': {'.kt', '.kts', '.scala'},
+	'record': {'.java', '.cs'},
+	'protocol': {'.swift'},
+	'extension': {'.swift', '.dart'},
+	'sub': {'.pl', '.pm'},
+	'proc': {'.nim', '.tcl'},
+	'mod': {'.rs'},
+	'impl': {'.rs'},
+}
 WORDS = (
-	r'(?:def|class|fn|func|function|struct|enum|union|trait|impl|interface|namespace|mod|module|type|macro_rules!'
-	r'|object|record|protocol|extension|sub|proc|fun|test|describe)'
+	r'(?P<word>def|defp|defmodule|defmacro|defmacrop|defguard|defprotocol|defimpl|cdef|cpdef|ctypedef|class|fn|func|function|struct|enum'
+	r'|union|trait|impl|@?interface|namespace|mod|module|type|macro_rules!|object|record|protocol|extension|sub|proc|fun'
+	r'|actor|typealias|delegate|mixin|typedef|given|method|iterator|template|macro)'
 )
 MODS = (
-	r'(?:(?:export|default|pub(?:\([^)]*\))?|public|private|protected|internal|static|final|abstract|async|unsafe'
-	r'|const|override|virtual|sealed|partial|extern(?:\s+"[^"]*")?|inline|local|declare|open|data|suspend)\s+)*'
+	r'(?:(?:export|default|pub(?:\([^)]*\))?|public|private|protected|internal|static|final|abstract|async|unsafe|const'
+	r'|override|virtual|sealed|partial|extern(?:\s+"[^"]*")?|inline|local|declare|open|data|suspend|readonly|ref|implicit'
+	r'|inner|annotation|companion|required|convenience|mutating|infix|operator|tailrec|external|case(?=\s+(?:class|object)\b)'
+	r'|fileprivate|indirect|nonisolated|nonmutating|dynamic|distributed|value|actual|expect|file|mutable|lazy|non-sealed'
+	r'|(?:private|protected)\[\w+\])\s+)*'
 )
-DEFINITION = re.compile(
-	rf'^\s*{MODS}{WORDS}\b\*?(?:<[^>]*>)?[\s(]+(?:\([^)]*\)\s*)?["\']?(?P<a>[\w$.:]+)'
-	r'|^\s*(?:export\s+)?(?:const|let|var|local|static)?\s*(?P<b>[\w$.]+)\s*[:=]\s*(?:async\s*)?'
-	r'(?:function\b|\([^)]*\)\s*(?::[^=]+)?=>|\w+\s*=>|lambda\b)'
-	r'|^\s*(?P<c>[\w.:-]+)\s*\(\)\s*\{'
-	r'|^\s*(?:[\w$<>\[\],.*&:~]+\s+)+[*&]*(?P<d>[\w$:~]+)\s*\([^;=]*(?:\{\s*(?:\}|.*[^;])?|\)\s*(?:const|override|noexcept|throws [\w., ]+)?|,)$'
-	r'|^\s*(?:async\s+|static\s+|get\s+|set\s+|#)*(?P<e>[\w$]+)\s*\([^;=]*\)\s*(?::[^{;]+)?\{$'
+KEYED = re.compile(
+	rf'\s*{MODS}{WORDS}(?:\s+(?:class|struct|interface))?(?:!?\s+|\s*\*\s*)(?:\([^)]*\)\s*)?'
+	r'(?P<name>["\'`][^"\'`]+|[\w$.:~#-]+|!?\w+|(?:(?<=def )|(?<=func ))[^\w\s()"\'`;,]+)'
 )
+# Definitions without a name.
+UNNAMED = {
+	'.kt': re.compile(rf'\s*{MODS}companion\s+(?P<name>object)\s*[:{{]'),
+	'.swift': re.compile(rf'\s*{MODS}(?P<name>deinit|init(?=[?!])|subscript)\b'),
+}
+UNNAMED['.kts'] = UNNAMED['.kt']
+ZIG_TYPE = re.compile(
+	r'\s*(?:pub\s+)?const\s+(?P<name>\w+)\s*=\s*(?:packed\s+|extern\s+)?(?:struct|enum|union|opaque|error)\b'
+)
+OBJC_METHOD = re.compile(r'\s*[-+]\s*\([^)]*\)\s*(?P<name>\w+)')
+C_KEYED = re.compile(
+	r'\s*(?:(?:typedef|static|const|constexpr|extern|export|inline|template|friend|volatile)\s+)*'
+	r'(?P<kind>enum\s+class|enum\s+struct|class|struct|union|enum|namespace|@interface|@implementation|@protocol)\b'
+	r'(?:\s*\[\[[^\]]*\]\]|\s+[A-Z][A-Z0-9_]+(?:\([^()]*\))?(?=\s+\w)|\s+(?:alignas|__declspec)\([^()]*\))*'
+	r'\s*(?P<name>(?:\w+::)*\w*)\s*(?:final\b\s*)?(?P<rest>.*)'
+)
+ASSIGNED = re.compile(
+	r'\s*(?:(?:export|const|let|var|local|static|public|private|protected|readonly|override)\s+)*'
+	r'(?P<name>[#\w$.]+(?:\([^()]*\)\.[\w$.]+)?(?:\[[^\]]*\])?)\s*'
+	r'(?:(?::[^=]*)?=|:)\s*(?:async\b\s*)?(?:(?P<sure>function\b|class\b|[\w$]+\s*=>|lambda\b)|\()'
+)
+TESTED = re.compile(r'\s*(?:test|it|describe|suite|context)(?:\.\w+)*\s*\(\s*(["\'`])(?P<name>[^"\'`]{1,80})')
+SHELL_FUNCTION = re.compile(
+	r'\s*(?:function\s+(?P<a>[\w.:+-]+)|(?P<b>[\w.:+-]+)\s*\(\))\s*(?:\(\)\s*)?(?P<rest>\{.*)?$'
+)
+CALLABLE = re.compile(
+	r'\s*(?P<before>(?:[\w$:.\[\]*&?@~-]+\s+)*)[*&#]*'
+	r'(?P<name>(?:[\w:~]*::)?operator\s*(?:\(\)|[^\s\w(]+|(?:const\s+)?[\w:]+[\s*&]*)|(?:[\w$]+\.)+[\w$]+|\[[\w$.]+\]|[\w$:~]+)\s*\('
+)
+QUALIFIERS = (
+	r'\s*(?:(?:const|volatile|override|final|mutable|a?sync\b\*?|&&?(?!&)|(?:noexcept|throw)(?:\s*\((?:[^()]|\([^()]*\))*\))?'
+	r'|[A-Z][A-Z0-9_]+(?:\([^()]*\))?)(?!\w)\s*)*'
+)
+BODY = re.compile(QUALIFIERS + r'(?:\{|try\b|(?:->|:(?!:)|throws\b|where\b|requires\b)[^;]*\{)')
+SCRIPT_BODY = re.compile(r'\s*(?:\{|:[^;]*\{)')
+C_BODY = re.compile(QUALIFIERS + r'(?::(?!:)|->)')
+INITIALISER = re.compile(r'\s*:\s*(?:$|[\w:]+\s*[({])')
+ARROW = re.compile(
+	r'\s*(?::[^;]*?)?=>(?!\s*(?:void\s*?(?:[;,|)}\n]|$)|(?:boolean|string|number|unknown|any|never)\b(?!\s*[.(\[])))'
+)
+NOISE = re.compile(
+	r'__attribute__\s*\(\s*\((?:[^()]|\([^()]*\))*\)\s*\)|(?:__declspec|alignas|explicit)\s*\([^()]*\)|extern\s+""|@[\w.]+\([^()]*\)|\[\[.*?\]\]'
+)
+# An attribute on the line of the definition: `@Test fun f()`, `[Fact] public void F()`, `/* package */ void f()`.
+INLINE = re.compile(
+	r'\s*(?:@(?!(?:interface|implementation|protocol)\b)[\w.:]+(?:\([^()]*\)\s*|\s+)|/\*[^*]*\*/\s*)+(?=[\w`@])'
+)
+CS_INLINE = re.compile(r'\s*(?:\[[^\[\]]*\]\s*)+(?=\w)')
+CS_TUPLE = re.compile(
+	r'(\b(?:public|private|protected|internal|static|async|override|virtual)\s+)\([^()]*\)(?=[\[\]?]*\s+\w+\s*\()'
+)
+GENERICS = re.compile(r'(?<!operator)(?<!<)<(?![<=])[^<>;{}]*>')
+STRINGS = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`(?:\\.|[^`\\])*`|(?P<comment>//.*|/\*.*?(?:\*/|$))')
+# The same with regex literals.
+SCRIPT_STRINGS = re.compile(
+	STRINGS.pattern + r'|(?:(?<=[(,=:\[!&|?{;])|(?<=return)|^)\s*/(?![/*])(?:\\.|\[(?:\\.|[^\]\\])*\]|[^/\\\[])+/[a-z]*'
+)
+CHARS = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.[^\']*|[^\'\\])\'|(?P<comment>//.*|/\*.*?(?:\*/|$))')
+GO_STRINGS = re.compile('`[^`]*`|' + CHARS.pattern)
+SHELL_STRINGS = re.compile(r'"(?:\\.|[^"\\])*"|\'[^\']*\'|(?P<comment>(?:^|(?<=\s))#.*)')
 HEADING = re.compile(r'(#{1,6})\s+(.*)')
-TABLE = re.compile(r'\s*\[+([^\]]+)\]+\s*$')
-CPP = re.compile(r'#\s*(?:if|ifdef|ifndef|else|elif|endif|define|undef|include|pragma)\b')
+TABLE = re.compile(r'\s*\[{1,2}([^\]]+)\]{1,2}\s*$')
+CPP = re.compile(
+	r'#\s*(?:if|ifn?def|else|elif|elifn?def|endif|define|undef|include|pragma|error|warning|(?:end)?region)\b'
+)
+REMARK = re.compile(r'\s*(?://+!?|/\*+!?|\*+/?|\#+|--+|;+)\s?')
+ATTRIBUTE = re.compile(r'\s*(?:@\w|#!?\[|\[\[?\w.*\]\s*$|template\b)')
+NO_SUMMARY = re.compile(
+	r'\W*$|\W*(?:eslint|prettier|clang-|nolint|shellcheck|noqa|pylint|pragma|type:|ts-|@ts-|spdx|copyright|region|endregion)'
+	r'|.*(?:-{4}|={4}|\*{4}|#{4})',
+	re.IGNORECASE,
+)
+
+
+LICENCE = re.compile(r'(?i)\blicen[sc]ed under\b|permission is hereby|use of this source code')
+DOC_TAG = re.compile(
+	r'</?(?:summary|remarks|para|p|b|i|em|code|c|see|seealso|inheritdoc|br|strong|tt|pre|a|ul|li|param|paramref|returns)\b[^<>]*>'
+	r'|\{@inheritDoc\}'
+)
+DOC_REFERENCE = re.compile(r'<\w+ \w+="(?:[A-Z]:)?([^"<>]*)"\s*/>')
+# The type of a C function on a line of its own.
+RETURN_TYPE = re.compile(r'(?!\s*(?:else|do|return)\b)\s*[A-Za-z_][\w\s:<>,*&]*[\w*&>]\s*$')
 
 
 class Text:
 	"""One file: its lines and the blocks (first line, last line, name) in it, all 0-based."""
 
 	def __init__(self, path):
-		with open(path, encoding='utf-8', errors='replace') as f:
-			self.lines = f.read().split('\n')
-		if self.lines and not self.lines[-1]:
+		with open(path, 'rb') as f:
+			data = f.read()
+		wide = data[:2] in (b'\xff\xfe', b'\xfe\xff')
+		# Only \n ends a line, as in ripgrep: a lone \r must not shift the numbers.
+		self.lines = [
+			x.removesuffix('\r') for x in data.decode('utf-16' if wide else 'utf-8-sig', 'replace').split('\n')
+		]
+		if not self.lines[-1]:
 			self.lines.pop()
-		ext = os.path.splitext(path)[1].lower()
-		self.blocks = (
-			self.sections() if ext in ('.md', '.markdown') else self.tables() if ext == '.toml' else self.code()
+		self.summaries = {}
+		self.dead = set()
+		self.steps = 0
+		self.group = set()
+		# The part of a line outside a string of several lines, and the lines where such a string ends.
+		self.cuts, self.tails, self.cleaned = {}, set(), {}
+		self.kind = kind(path, self.lines[0] if self.lines else '')
+		self.strings = (
+			SHELL_STRINGS
+			if self.kind in SHELL or self.kind in ('.pl', '.pm', '.rb')
+			else SCRIPT_STRINGS
+			if self.kind in SCRIPT
+			else GO_STRINGS
+			if self.kind == '.go'
+			else CHARS
+			if self.kind in C_LIKE or self.kind in ('.rs', '.go', '.java', '.cs', '.kt')
+			else STRINGS
 		)
+		if self.kind in DATA or (not wide and b'\0' in data[:8192]):
+			self.blocks = []
+		elif self.kind in ('.md', '.markdown'):
+			self.blocks = self.sections()
+		elif self.kind == '.toml':
+			self.blocks = self.tables()
+		else:
+			# The tree of a large data file can fill the memory of a small machine.
+			small = self.kind in ('.py', '.pyi') and len(data) < 1_000_000
+			parsed = self.python('\n'.join(self.lines).replace('\r', ' ')) if small else None
+			self.blocks = self.code() if parsed is None else parsed
+		self.starts = [b[0] for b in self.blocks]
+		# The last line that the blocks up to this one reach.
+		self.reach = list(itertools.accumulate((b[1] for b in self.blocks), max))
 
 	def sections(self):
 		heads, fence = [], ''
@@ -66,55 +244,487 @@ class Text:
 				fence = '' if fence else mark
 			elif not fence and (m := HEADING.match(line)):
 				heads.append((i, len(m[1]), m[2]))
-		ends = [
-			next((j for j, d, _ in heads[n + 1 :] if d <= depth), len(self.lines))
-			for n, (_, depth, _) in enumerate(heads)
-		]
-		return [(i, end - 1, name) for (i, _, name), end in zip(heads, ends, strict=True)]
+		out, open_ = [], []
+		for i, depth, name in [*heads, (len(self.lines), 0, '')]:
+			while open_ and open_[-1][1] >= depth:
+				first, _, title = open_.pop()
+				out.append((first, i - 1, title))
+			open_.append((i, depth, name))
+		return sorted(out)
 
 	def tables(self):
 		heads = [(i, m[1]) for i, line in enumerate(self.lines) if (m := TABLE.match(line))]
 		ends = [i for i, _ in heads[1:]] + [len(self.lines)]
-		return [(i, end - 1, name) for (i, name), end in zip(heads, ends, strict=True)]
+		return [(i, end - 1, name) for (i, name), end in zip(heads, ends, strict=False)]
+
+	def python(self, source):
+		"""The blocks from Python's own parser, or None when it cannot read the file."""
+		try:
+			with warnings.catch_warnings():
+				warnings.simplefilter('ignore')
+				tree = ast.parse(source)
+			out = []
+			for node in ast.walk(tree):
+				if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+					out.append((node.lineno - 1, (node.end_lineno or node.lineno) - 1, node.name))
+					if doc := ast.get_docstring(node):
+						self.summaries[node.lineno - 1] = summary(doc.split('\n'))
+				elif (
+					isinstance(node, ast.Assign)
+					and isinstance(node.value, ast.Lambda)
+					and isinstance(node.targets[0], ast.Name)
+				):
+					out.append((node.lineno - 1, (node.end_lineno or node.lineno) - 1, node.targets[0].id))
+		except (SyntaxError, ValueError, RecursionError, MemoryError):
+			return None
+		return sorted(out)
 
 	def code(self):
-		return [(i, self.end(i), name) for i, line in enumerate(self.lines) if (name := defined(line))]
+		if self.kind not in SHELL and self.kind not in NO_BRACES:
+			open_ = False
+			for i, line in enumerate(self.lines):
+				text = line.strip()
+				if open_ or text.startswith('/*'):
+					open_ = '*/' not in text[0 if open_ else 2 :]
+					if open_ or text.endswith('*/'):
+						self.dead.add(i)
+				elif '/*' in text and len(line) <= LONG:
+					open_ = any(
+						(m['comment'] or '*/')[:2] == '/*' and '*/' not in m[0] for m in self.strings.finditer(line)
+					) and any('*/' in x for x in self.lines[i + 1 : i + 200])
+		if self.kind in ('.pl', '.pm', '.rb'):
+			open_ = False
+			for i, line in enumerate(self.lines):
+				open_ = open_ or bool(re.match(r'=[a-z]|__(?:END|DATA)__$', line))
+				if open_:
+					self.dead.add(i)
+					open_ = not re.match(r'=(?:cut|end)\b', line)
+		if self.kind == '.go':
+			for i, line in enumerate(self.lines):
+				if re.match(r'type \($', line):
+					for j in range(i + 1, len(self.lines)):
+						if self.lines[j].startswith(')'):
+							break
+						if re.match(r'\t\w+(?:\[.*?\])?\s+=?\s*[\w*\[(]', self.lines[j]):
+							self.group.add(j)
+		if self.kind in SCRIPT or self.kind == '.go':
+			open_, dead = False, set(self.dead)
+			for i, line in enumerate(self.lines):
+				if i in self.dead or len(line) > LONG:
+					continue
+				if open_:
+					self.cleaned.pop(i, None)
+					self.cuts[i] = slice(line.find('`') + 1, None)
+					if '`' in line and not self.clean(i).count('`') % 2:
+						self.tails.add(i)
+						open_ = False
+					else:
+						self.dead.add(i)
+				elif '`' in line and self.clean(i).count('`') % 2:
+					self.cleaned.pop(i, None)
+					self.cuts[i] = slice(0, line.rfind('`'))
+					open_ = True
+			if open_:
+				# A backtick without its pair: the lines after it are code.
+				self.dead, self.cuts, self.tails, self.cleaned = dead, {}, set(), {}
+		out = []
+		for i in range(len(self.lines)):
+			if name := self.defined(i):
+				end = self.end(i)
+				if self.lines[i].lstrip().startswith('typedef') and (
+					m := re.match(r'\s*\}\s*(?:__\w+(?:\(\(.*?\)\))?\s*)?\*?(\w+)', self.lines[end])
+				):
+					name = m[1] if name in ('typedef', m[1]) else f'{name} {m[1]}'
+				out.append((i, end, name))
+		return out
+
+	def clean(self, i):
+		"""Line i without comments, and with empty strings. A very long line stays as it is."""
+		if i in self.cleaned:
+			return self.cleaned[i]
+		line = self.lines[i][self.cuts[i]] if i in self.cuts else self.lines[i]
+		if len(line) <= LONG:
+			strings = STRINGS if self.kind in SCRIPT and '/' not in line else self.strings
+			line = strings.sub(lambda m: '' if m['comment'] else '""', line)
+		self.cleaned[i] = line
+		return line
+
+	def next(self, i):
+		"""The number of the next line of code after line i, or None."""
+		for j in range(i + 1, min(i + 30, len(self.lines))):
+			if j not in self.dead and self.clean(j).strip() and not CPP.match(self.lines[j]):
+				return j
+		return None
+
+	def after(self, i, start, line):
+		"""What follows the parenthesis that opens at `start` in line i, up to the end of the next line of code."""
+		depth = 0
+		for _ in range(60):
+			for m in re.finditer(r'[()]', line[start:]):
+				depth += 1 if m[0] == '(' else -1
+				if not depth:
+					rest = line[start + m.end() :]
+					for _ in range(12):
+						i = self.next(i)
+						if rest.rstrip().endswith((';', '{', '}')) or i is None:
+							break
+						rest = f'{rest}\n{self.clean(i).strip()}'
+						if not re.match(r'\s*(?::(?!:)|->|throws\b|where\b|noexcept\b)', rest) or (
+							self.kind in SCRIPT and rest.rstrip()[-1:] not in '<,[(|&:'
+						):
+							break
+					return rest
+			j = self.next(i)
+			if j is None:
+				break
+			i, line, start = j, self.clean(j), 0
+		return ';'
+
+	def defined(self, i):
+		"""The name that line i defines, or ''."""
+		raw = self.lines[i]
+		if not raw or len(raw) > 400 or i in self.dead or raw.lstrip()[:2] in ('* ', '--'):
+			return ''
+		if self.kind in SHELL:
+			m = SHELL_FUNCTION.match(self.clean(i))
+			if not m or not (m['rest'] or ((j := self.next(i)) is not None and self.lines[j].lstrip()[:1] in '{(')):
+				return ''
+			return m['a'] or m['b']
+		if i in self.group:
+			return raw.split()[0]
+		line = plain(self.clean(i))
+		if '@' in line or '/*' in raw:
+			line = INLINE.sub('', line)
+		if self.kind == '.cs':
+			line = CS_TUPLE.sub(r'\1tuple', CS_INLINE.sub('', line))
+		if self.kind in C_LIKE:
+			if self.kind in ('.m', '.mm') and (m := OBJC_METHOD.match(line)):
+				return m['name'] if self.opens(i, line) or self.after_objc(i) else ''
+			if (m := C_KEYED.match(line)) and (name := self.c_type(i, m)):
+				return name
+		elif self.kind in UNNAMED and (m := UNNAMED[self.kind].match(line)):
+			return 'companion' if m['name'] == 'object' else m['name']
+		elif self.kind == '.zig' and (m := ZIG_TYPE.match(line)):
+			return m['name']
+		elif (m := KEYED.match(plain(raw) if '"' in line else line)) and (
+			not self.kind
+			or (self.kind in ONLY.get(m['word'], {self.kind}) and m['word'] in WORDS_IN.get(self.kind, {m['word']}))
+		):
+			if m['word'] == 'impl' and self.kind == '.rs':
+				return re.split(r'\{|\bwhere\b', line.split('impl', 1)[1])[0].strip()
+			name, rest = m['name'].rstrip(':').strip('"\'`'), line[m.end() :].strip()
+			if self.kind in SCRIPT and m['word'] == 'type':
+				j = self.next(i)
+				if rest[:1] not in ('=', '<') and (rest or j is None or self.lines[j].lstrip()[:1] != '='):
+					return ''
+			if m['word'] in ('cdef', 'cpdef', 'ctypedef') and not re.match(
+				r'.*\b(?:class|struct|enum|union|extern|fused)\b', line
+			):
+				m = re.match(r'\s*(?:\([^()]*\))?[^=(]*?(\w+)\s*\(', re.sub(r'\[[^\]]*\]', '', line[m.end('word') :]))
+				return m[1] if m else ''
+			if name and (self.kind or self.opens(i, line)):
+				return name
+		elif self.kind in SCRIPT and (m := TESTED.match(raw)):
+			return m['name']
+		if (self.kind in SCRIPT or self.kind in NO_BRACES or self.kind in ('.php', '')) and (m := ASSIGNED.match(line)):
+			if m['sure']:
+				return m['name']
+			after = self.after(i, m.end() - 1, line)
+			# `name: () => T;` is a member of a type.
+			if ARROW.match(after) and (
+				'=' in line[m.end('name') : m.end()] or not re.match(r'(?:[^=\n]|=>)*;\s*(?:\n|$)', after)
+			):
+				return m['name']
+		return self.callable(i, line)
+
+	def opens(self, i, line):
+		"""Whether a body follows line i."""
+		return line.rstrip().endswith(('{', ':')) or ((j := self.next(i)) is not None and self.lines[j].strip() == '{')
+
+	def c_type(self, i, m):
+		rest = m['rest'].strip()
+		if not rest and (j := self.next(i)) is not None:
+			rest = self.clean(j).strip()
+		if m['kind'] in ('@interface', '@implementation', '@protocol'):
+			return '' if m['rest'].rstrip().endswith(';') else m['name']
+		if not (rest[:1] == '{' or (rest[:1] == ':' and rest[:2] != '::')):
+			return ''
+		return m['name'].strip(':') or ('typedef' if 'typedef' in m[0] else m['kind'])
+
+	def callable(self, i, line):
+		"""The name of a function that starts with its type or its name: `int area()`, `save(x) {`."""
+		if (line.rstrip().endswith(';') and not re.search(r'\{|=>', line)) or not (m := CALLABLE.match(line)):
+			return ''
+		name, before = m['name'].strip(':'), m['before'].split()
+		if '.' in name and not name.startswith('[') and not (self.kind == '.dart' or (self.kind == '.cs' and before)):
+			return ''
+		if name.startswith('[') and self.kind not in SCRIPT:
+			return ''
+		if not name or name in STATEMENT or (self.kind in KEYWORD and name not in ('init', 'constructor')):
+			return ''
+		if before and (
+			(before[0] in STATEMENT and before[0] not in ('async', 'synchronized'))
+			or before[0] in LEADING
+			or any(re.search(r'(?<!:):$|^[^\w*&]+$', x) for x in before)
+		):
+			return ''
+		if (
+			not before
+			and self.kind not in SCRIPT
+			and (
+				name in LEADING or self.kind in ('.groovy', '.gradle') or (self.kind in C_LIKE and self.initialises(i))
+			)
+		):
+			return ''
+		after = self.after(i, m.end() - 1, line)
+		if (SCRIPT_BODY if self.kind in SCRIPT else BODY).match(after) or (
+			self.kind in ('.cs', '.dart') and before and ARROW.match(after)
+		):
+			return name
+		if self.kind == '.cs' and re.match(r'\s*:\s*(?:base|this)\s*\(', after):
+			return name
+		if self.kind not in C_LIKE or not C_BODY.match(after):
+			return ''
+		return name if before or '::' in name or INITIALISER.match(after) else ''
+
+	def after_objc(self, i):
+		"""Whether an Objective-C method whose name starts in line i has a body."""
+		for j in range(i, min(i + 20, len(self.lines))):
+			text = self.clean(j).rstrip()
+			if text.endswith(('{', ';')) or (j > i and text.lstrip()[:1] == '{'):
+				return not text.endswith(';')
+		return False
+
+	def initialises(self, i):
+		"""Whether line i goes on with the member initialisers of a C++ constructor."""
+		before = next((x for j in range(i - 1, max(-1, i - 10), -1) if (x := self.clean(j).rstrip())), '')
+		return before.endswith(',') or (before.endswith(':') and ')' in before)
 
 	def end(self, start):
-		"""Last line of the block that starts here: the next line that is not deeper ends it."""
+		"""The last line of the block that starts here."""
 		depth, last = indent(self.lines[start]), start
-		if self.lines[start].rstrip().endswith((';', '}')):
+		if re.match(r'\s*@(?:interface|implementation|protocol)\b', self.lines[start]):
+			return next((i for i in range(start, len(self.lines)) if self.lines[i].startswith('@end')), start)
+		if self.kind not in NO_BRACES:
+			end = self.closed(start)
+			if end is not None:
+				return end
+		if re.search(r'(?:;|\bend)[,;)]*$' if self.kind in NO_BRACES else r'[;}]$', self.clean(start).rstrip()):
 			return start
+		if self.kind == '.jl' and re.match(r'\s*(?:bare)?module\b', self.lines[start]):
+			# The body of a module is not indented.
+			return next(
+				(i for i in range(len(self.lines) - 1, start, -1) if re.match(r'end\b', self.lines[i][depth:])), start
+			)
 		for i in range(start + 1, len(self.lines)):
 			line = self.lines[i]
 			text = line.strip()
 			if not text or CPP.match(line):
 				continue
-			if indent(line) > depth:
+			if indent(line) > depth or (self.kind == '.rb' and re.match(r'(?:rescue|ensure|else)\b', text)):
 				last = i
 			elif text[0] in '{)]' and not text.endswith((';', ',')):
 				last = i
 				if text.endswith('}') and text[0] == '{':
 					break
 			else:
-				return i if text[0] in '})]' or re.match(r'(?:end|fi|done|esac)\b', text) else last
+				return i if text[0] in '})]' or re.match(r'(?:end(?:f\w*|def|class)?|fi|done|esac)\b', text) else last
+		return last
+
+	def closed(self, start):
+		"""The line that closes the braces of this block, or None when there is no such line."""
+		home = depth = indent(self.lines[start])
+		last, braces, parens, body = start, 0, 0, False
+		# `whole`: a line inside the body can hold its closing brace. `open_`: the last line of a C++ namespace goes on.
+		whole, open_, members, code = False, False, False, ''
+		# The first closing brace below the start of the block, for a block whose braces do not match.
+		below = None
+		for i in range(start, len(self.lines)):
+			line = self.lines[i]
+			# In a file full of open braces every block would read on to the end.
+			self.steps += 1
+			if self.steps > 100_000 + 30 * len(self.lines):
+				return below
+			if i in self.dead or not line.strip():
+				continue
+			deeper = i > start and indent(line) > depth
+			if body and deeper and not whole and not open_:
+				# Deeper lines cannot close the block. This also skips most text in strings.
+				continue
+			if CPP.match(line.lstrip()):
+				continue
+			members = members or (
+				not body
+				and bool(
+					code.endswith(':') or re.match(r':(?!:)', code)
+					if self.kind in C_LIKE
+					else re.match(r'(?:extends|implements|permits)\b', code)
+				)
+			)
+			more, code = members and code.endswith((',', ':')), self.clean(i).strip()
+			if not code:
+				last = i if i in self.tails else last
+				continue
+			ended = indent(line) < depth or not (
+				more
+				or i in self.tails
+				or re.match(
+					r'[{}()\]:,=>]|->|(?:where|try|extends|implements|permits|throws|noexcept|requires)\b', code
+				)
+			)
+			if not body and not deeper and i > start and parens <= 0 and ended:
+				return last
+			if body and below is None and code[0] == '}' and indent(line) == home:
+				below = i
+			was, inside = parens, body
+			braces += code.count('{') - code.count('}')
+			parens += code.count('(') + code.count('[') - code.count(')') - code.count(']')
+			if braces < 0:
+				return below if body else last
+			last = i
+			# A brace in the parameters opens a type, not the body: `f(a: {`. In `test('x', () => {` it is the body.
+			body = body or (braces > 0 and (parens <= 0 or (i == start and bool(re.search(r'(?:=>|\))\s*\{$', code)))))
+			if inside:
+				open_ = self.kind in C_LIKE and not code.endswith((';', '{', '}', ':', '>'))
+			elif body:
+				whole = not code.endswith('{')
+				if deeper and was <= 0 and code[0] == '{' and (self.kind in C_LIKE or self.kind in ('.pl', '.pm')):
+					depth = indent(line)
+			elif (
+				not braces
+				and parens <= 0
+				and re.search(
+					r'(?<![=!<>])=>?$|[&|]$' if re.search(r'\btype\b', self.lines[start]) else r'(?<![=!<>])=>?$', code
+				)
+				and (j := self.next(i)) is not None
+				and indent(self.lines[j]) > home
+			):
+				# An expression: it goes on as long as the lines are deeper.
+				return self.deeper(i, home)
+			if braces or (parens > 0 and not body):
+				continue
+			if code.endswith(';'):
+				return i
+			if (members or re.match(r':(?!:)', code)) and code.endswith(',') and not body:
+				continue
+			if body or '}' in code:
+				j = self.next(i)
+				if body or j is None or self.lines[j].lstrip()[:1] not in '{,':
+					return i
+		return below if body else last
+
+	def deeper(self, start, depth):
+		"""The last line of an expression that starts below line `start`."""
+		last = start
+		for i in range(start + 1, len(self.lines)):
+			line = self.lines[i]
+			if i in self.tails:
+				last = i
+			elif i in self.dead or not line.strip():
+				continue
+			elif indent(line) <= depth:
+				return (
+					i
+					if last > start
+					and line.strip()[0] in ')]}'
+					and indent(line) == depth
+					and self.lines[last].rstrip()[-1:] in '([{,'
+					else last
+				)
+			else:
+				last = i
 		return last
 
 	def around(self, i):
 		"""The innermost block that holds line i, or None."""
-		return max((b for b in self.blocks if b[0] <= i <= b[1]), default=None, key=lambda b: (b[0], -b[1]))
+		for n in range(bisect.bisect_right(self.starts, i) - 1, -1, -1):
+			if self.reach[n] < i:
+				break
+			if self.blocks[n][1] >= i:
+				return self.blocks[n]
+		return None
+
+	def summary(self, i):
+		"""The first sentence of the docstring of the block at line i, or of the comment above it."""
+		if i in self.summaries or self.kind in ('.md', '.markdown', '.toml'):
+			return self.summaries.get(i, '')
+		i -= 1
+		if self.kind in C_LIKE and i > 0 and RETURN_TYPE.match(self.lines[i]):
+			i -= 1
+		while i >= 0 and i not in self.dead:
+			if re.match(r'\s*[)\]}]+$', self.lines[i]):
+				# The last line of an attribute of several lines.
+				depth = indent(self.lines[i])
+				i = next((j for j in range(i - 1, max(-1, i - 40), -1) if indent(self.lines[j]) <= depth), -1)
+			if i < 0 or not ATTRIBUTE.match(self.lines[i]):
+				break
+			i -= 1
+		out = []
+		hash_ = self.kind in SHELL or self.kind in NO_BRACES or self.kind in ('.pl', '.pm', '.php', '')
+		while i >= 0 and len(out) < 400:
+			text = self.lines[i].strip()
+			if (
+				(i in self.dead and self.kind in ('.pl', '.pm'))
+				or (i not in self.dead and not text.startswith(('//', '--', '#' if hash_ else '//')))
+				or text.startswith('#!')
+			):
+				# A comment that starts behind the code of another line belongs to that line.
+				if i + 1 in self.dead and not self.lines[i + 1].lstrip().startswith('/*') and '/*' in text:
+					out = []
+				break
+			out.append(REMARK.sub('', self.lines[i], count=1).replace('*/', ''))
+			if text.startswith('/*'):
+				break
+			i -= 1
+		return summary(out[::-1])
 
 
-def defined(line):
-	"""The name that this line of code defines, or ''."""
-	if len(line) > 400 or not (m := DEFINITION.match(line)):
-		return ''
-	name = next(g for g in m.groups() if g)
-	return '' if name in SKIP or line.split(None, 1)[0] in SKIP else name
+def kind(path, first):
+	"""The suffix that stands for the language of a file; '' when it is not known."""
+	ext = os.path.splitext(path)[1].lower()
+	if ext or not (m := SHEBANG.match(first)):
+		return ext
+	return SHEBANGS[(m.lastindex or 1) - 1]
+
+
+def plain(line):
+	"""A line of code without attributes and type arguments."""
+	line = NOISE.sub('', line)
+	for _ in range(4):
+		line, n = GENERICS.subn('', line)
+		if not n:
+			break
+	return line
 
 
 def indent(line):
+	line = line.expandtabs(8)
 	return len(line) - len(line.lstrip())
+
+
+def summary(lines):
+	"""The first sentence in the lines of a comment, at most 100 characters."""
+	out, fence, licence = [], False, False
+	for line in lines:
+		text = DOC_TAG.sub('', DOC_REFERENCE.sub(r'\1', re.sub(r'^[\\@]brief\s+', '', line.strip())))
+		if text.startswith('```'):
+			fence = not fence
+		licence = bool(text) and (licence or bool(LICENCE.search(text)))
+		if (
+			licence
+			or fence
+			or NO_SUMMARY.match(text)
+			or text[:1] in ('@', '\\')
+			or (not out and re.match(r'#+ \w+$|\w+:$', text))
+		):
+			if out:
+				break
+			continue
+		out.append(text)
+		if re.search(r'[.!?:]$', text):
+			break
+	text = re.split(r'(?<=[.!?])(?<!\bi\.e\.)(?<!\be\.g\.)\s', ' '.join(out), maxsplit=1)[0]
+	return text if len(text) <= 100 else text[:99].rstrip() + '…'
 
 
 def loose(term):
@@ -126,63 +736,108 @@ def loose(term):
 	return '|'.join(r'[\s_-]?'.join(w) for w in words if w) or term
 
 
-def rg(term, paths, *flags):
-	"""{path: {0-based line: is it a definition}} and an error text."""
-	cmd = ['rg', '-n', '-0', '-H', '--no-heading', '--no-config', '--color=never', '-M400', '--max-filesize=20M']
+def hint(line):
+	"""Whether a line looks like a definition, without the lines around it."""
+	line = line.rstrip()
+	if KEYED.match(line) or ASSIGNED.match(line) or re.match(r'\s*\}\s*\*?\w+\s*;', line):
+		return True
+	m = CALLABLE.match(line)
+	before = m['before'].split() if m else []
+	typed = bool(before) and before[0] not in STATEMENT | LEADING and not line.endswith(';')
+	return bool(m) and (typed or line.endswith('{'))
+
+
+def tidy(path):
+	"""The path in its short form. One with `..` stays as it is, because a link can be in front of it."""
+	return path if '..' in path.split(os.sep) else os.path.normpath(path)
+
+
+def ripgrep(*args):
+	"""The finished run of rg, or None when it took too long."""
 	try:
-		r = subprocess.run([*cmd, *flags, '-e', term, '--', *paths], capture_output=True, timeout=30, check=False)
+		return subprocess.run(
+			['rg', '--no-config', '-0', '--max-filesize=20M', *args], capture_output=True, timeout=30, check=False
+		)
 	except FileNotFoundError:
-		sys.exit('seek: needs ripgrep (rg)')
+		print('seek: needs ripgrep (rg)', file=sys.stderr)
+		sys.exit(2)
 	except subprocess.TimeoutExpired:
-		return {}, 'stopped after 30 s: name a smaller folder'
+		return None
+
+
+def globs(a):
+	"""The flags for -g. A file type, unlike a glob, does not bring back ignored files."""
+	out = []
+	for g in a.glob:
+		out += [f'--glob={g}'] if g[:1] == '!' or '/' in g else [f'--type-add=seek:{g}', '--type=seek']
+	return out
+
+
+def rg(term, paths, *flags):
+	"""{path: {0-based line: (does it look like a definition, first byte of the match)}} and an error text."""
+	r = ripgrep(
+		*('-n', '--column', '-H', '--no-heading', '--color=never', '-M400', '--crlf', *flags, '-e', term, '--', *paths)
+	)
+	if r is None:
+		return {}, TOO_SLOW
 	hits = {}
-	for path, line, text in re.findall(rb'([^\0\n]+)\0(\d+):(.*)', r.stdout):
-		hits.setdefault(os.fsdecode(path), {})[int(line) - 1] = bool(defined(text.decode(errors='replace')))
-	error = os.fsdecode(r.stderr).strip()
-	return hits, error if r.returncode == 2 and not hits else ''
+	for path, line, column, text in re.findall(rb'([^\0]+)\0(\d+):(\d+):(.*)\n?', r.stdout):
+		found = hint(text.decode(errors='replace')), int(column) - 1
+		hits.setdefault(tidy(os.fsdecode(path)), {})[int(line) - 1] = found
+	return hits, os.fsdecode(r.stderr).strip() if r.returncode == 2 and not hits else ''
+
+
+def whole(term):
+	"""A regex for the TERM as a whole name: `Cart`, `operator==`, `~Cart`."""
+	first = '' if re.match(r'\\[^\w]|[!=~#@%&<>-]', term) else r'\b'
+	last = '' if re.search(r'(?:\\[^\w]|[!=~#@%&<>-])$', term) else r'\b'
+	return f'{first}(?:{term}){last}'
 
 
 def search(term, paths, notes, a):
 	"""The hits of one TERM, with a note for each looser way it was searched."""
-	flags = [f'--glob={g}' for g in a.glob] + ['-i'] * a.ignore_case
+	flags = globs(a) + ['-i'] * a.ignore_case
 
 	def run(t, *more):
-		return rg(rf'\b(?:{t})\b' if a.definition else t, paths, *flags, *more)
+		return rg(whole(t) if a.definition else t, paths, *flags, *more)
 
 	hits, error = run(term)
 	if 'regex parse error' in error:
 		notes.append(f'{term!r} is not a valid regex: searched as plain text')
 		term = re.sub(r'([][(){}.*+?^$|\\])', r'\\\1', term)
 		hits, error = run(term)
-	if not hits and not error:
+	if not hits and error != TOO_SLOW:
 		hits, error = run(loose(term), '-i')
 		if hits:
 			notes.append(f'{term!r}: no exact match, these match /{loose(term)}/ in any case')
-	if not hits and not error and not any(os.path.realpath(p) in ('/', os.path.expanduser('~')) for p in paths):
+	home = any(os.path.realpath(p) in ('/', os.path.expanduser('~')) for p in paths)
+	if not hits and error != TOO_SLOW and not home:
 		hits, error = run(term, '-uu', '--glob=!.git')
 		if hits:
 			notes.append(f'{term!r}: only in hidden or ignored files')
 	if error:
-		notes.append(f'{term!r}: {error.splitlines()[-1]}')
+		a.failed = True
+		notes.append(f'{term!r}: {error.splitlines()[0]}')
 	elif not hits:
 		notes.append(f'{term!r}: no match')
 	return hits
 
 
-def cut(line, terms):
-	"""A line of at most WIDTH characters, around the first match when it is longer."""
+def cut(line, column=0):
+	"""A line of at most WIDTH characters, around the match at this byte when it is longer."""
+	at = len(line.encode(errors='replace')[:column].decode(errors='ignore').expandtabs(4))
 	line = CONTROL.sub('\N{REPLACEMENT CHARACTER}', line.expandtabs(4))
 	if len(line) <= WIDTH:
 		return line
-	at = 0
-	for t in terms:
-		try:
-			if m := re.search(t, line, re.IGNORECASE):
-				at = max(0, m.start() - WIDTH // 3)
-				break
-		except re.error:
-			continue
+	at = max(0, at - WIDTH // 3)
 	return ('…' if at else '') + line[at : at + WIDTH] + ('…' if at + WIDTH < len(line) else '')
+
+
+def names(name, terms):
+	"""Whether one of the TERMs is in the name of a block, and not only elsewhere on its first line."""
+	return any(
+		not re.fullmatch(r'[\w|-]+', t) or re.search(rf'\b(?:{t}|{loose(t)})\b', name, re.IGNORECASE) for t in terms
+	)
 
 
 def spans(text, block, hits, limit, around):
@@ -212,12 +867,12 @@ def collect(files, a, notes):
 		groups = {}
 		for i in sorted(h for h in hits if h < len(text.lines)):
 			block = text.around(i)
-			if not a.definition or (block and block[0] == i):
+			if not a.definition or (block and i in block[:2] and names(block[2], hits[i])):
 				groups.setdefault(block or (i // 40, -1, ''), []).append(i)
 		ranked = []
 		for block, lines in groups.items():
 			found = set().union(*(hits[i] for i in lines))
-			ranked.append(((block[0] not in lines, -len(found), -min(len(lines), 5)), block, lines))
+			ranked.append(((block[1] < 0 or block[0] not in lines, -len(found), -min(len(lines), 5)), block, lines))
 		for n, (rank, block, lines) in enumerate(sorted(ranked, key=lambda b: b[0])):
 			# From the fourth on, the blocks of one file go behind the first ones of the others.
 			out.append(((*rank[:2], n // 3, rank[2], path), path, text, block if block[1] >= 0 else None, lines))
@@ -225,56 +880,148 @@ def collect(files, a, notes):
 
 
 def find(a, terms, paths):
-	"""Notes, {path: [(first line, printed lines)]} and {path: lines left out}."""
-	notes, files, defines = [], {}, set()
+	"""Notes, {path: {line: its text}} and {path: matching lines left out}."""
+	notes, files, defines, columns = [], {}, set(), {}
 	for t in terms:
 		for path, lines in search(t, paths, notes, a).items():
-			for i, is_def in lines.items():
+			for i, (is_def, column) in lines.items():
 				files.setdefault(path, {}).setdefault(i, set()).add(t)
+				columns.setdefault((path, i), column)
 				if is_def:
 					defines.add(path)
 	best = sorted(files.items(), key=lambda f: (f[0] not in defines, -len(set().union(*f[1].values())), f[0]))
-	shown, left, room = {}, {p: list(h) for p, h in best[MAX_FILES:] if not a.definition}, a.chars
-	blocks = collect(best[:MAX_FILES], a, notes)
+	blocks, read = collect(best[:MAX_FILES], a, notes), MAX_FILES
+	while a.definition and not blocks and read < len(best):
+		blocks = collect(best[read : read + MAX_FILES], a, notes)
+		read += MAX_FILES
+	if read < len(best):
+		notes.append(f'{len(best) - read} more files with matches were not read: name a folder or use -g')
 	few = len(blocks) <= 6
-	limit = a.lines or (200 if a.definition else 40 if few else 15)
-	for _, path, text, block, lines in blocks:
-		body = []
+	limit = a.lines or (MAX_BYTES if a.definition else 40 if few else 15)
+	shown, left, room = {}, {}, a.chars
+
+	def body(path, text, block, lines, limit):
+		"""The lines of a block that are not shown yet, and their size."""
+		new = {}
 		for x, y in spans(text, block, lines, limit, 3 if few else 1):
-			body += ['   …'] if body else []
 			for i in range(x, y + 1):
-				body.append(f'{i + 1:>4}{":" if i in lines else " "} {cut(text.lines[i], terms)}'.rstrip())
-		size = sum(len(x) + 1 for x in body)
+				if i not in shown.get(path, ()):
+					mark = ':' if i in files[path] else ' '
+					new[i] = f'{i + 1:>4}{mark} {cut(text.lines[i], columns.get((path, i), 0))}'.rstrip()
+		return new, sum(len(x) + 1 for x in new.values()) + (0 if path in shown else len(path) + 4)
+
+	for _, path, text, block, lines in blocks:
+		new, size = body(path, text, block, lines, limit)
+		full = size
+		if size > room and (shown or not a.definition):
+			new, size = body(path, text, block, lines, 0)
 		if size > room and shown:
 			left.setdefault(path, []).extend(lines)
 			continue
+		if size > room:
+			kept = fit(list(new.values()), room)[0]
+			new, size = dict(list(new.items())[: len(kept)]), room
+			left[path] = lines
+		if block and a.definition and size < full:
+			notes.append(f'{path}:{block[0] + 1}-{block[1] + 1} is cut off: -c {full} shows it, -o lists its parts')
 		room -= size
-		shown.setdefault(path, []).append((lines[0], body))
+		shown.setdefault(path, {}).update(new)
+	left = {p: rest for p, lines in left.items() if (rest := [i for i in lines if i not in shown.get(p, ())])}
 	return notes, shown, left
 
 
+def fit(lines, room):
+	"""The first lines that fit in `room` characters, at least one, and their size."""
+	size = 0
+	for n, line in enumerate(lines):
+		size += len(line) + 1
+		if size > room and n:
+			return lines[:n], size - len(line) - 1
+	return lines, size
+
+
+def label(text, block, summaries):
+	"""One line of the outline: the range, the first line of the block and what its comment says."""
+	x, y, name = block
+	line = cut(text.lines[x]).rstrip()
+	if text.lines[x].lstrip().startswith('typedef') and (last := name.split()[-1]) not in line.split():
+		line += f' … }} {last}'
+	about = cut(text.summary(x)) if summaries else ''
+	return f'{x + 1:>4}-{y + 1:<4} {line}{"  -- " if about else ""}{about}'
+
+
+def folder(path, base, depth):
+	"""The folder at `depth` levels below `base` that holds this file, or None when the file is higher up."""
+	parts = os.path.relpath(path, base).split(os.sep)[:-1]
+	return os.path.normpath(os.path.join(base, *parts[:depth])) if len(parts) >= depth else None
+
+
 def outline(a, paths):
-	cmd = ['rg', '--files', '--no-config', '--max-filesize=20M', *(f'--glob={g}' for g in a.glob), '--', *paths]
-	names = sorted(os.fsdecode(subprocess.run(cmd, capture_output=True, check=False).stdout).splitlines())
-	room, left, shown = a.chars, 0, False
-	for path in names:
+	"""The lines of the outline: each definition when they fit, else the names in each file, else a line per folder."""
+	r = ripgrep('--files', *globs(a), '--', *paths)
+	found = {tidy(p): p for x in (r.stdout if r else b'').split(b'\0') if (p := os.fsdecode(x))}
+	if r is None or (r.returncode == 2 and not found):
+		a.failed = True
+		return ['! ' + (os.fsdecode(r.stderr).strip().split('\n')[0] if r else TOO_SLOW)]
+	if len(found) > MAX_OUTLINE:
+		a.failed = True
+		return [f'! {len(found)} files: name a smaller folder, or use -g']
+	bases = sorted((p for p in paths if os.path.isdir(p)), key=len, reverse=True)
+	files, empty = [], 0
+	for name, path in found.items():
 		try:
 			text = Text(path)
 		except OSError:
 			continue
-		if not text.blocks and len(names) > 1:
+		if not text.blocks and len(found) > 1:
+			empty += 1
 			continue
-		out = [f'== {os.path.normpath(path)} ({len(text.lines)} lines)']
-		for x, y, _ in text.blocks:
-			out.append(f'{x + 1:>4}-{y + 1:<4} {cut(text.lines[x], [])}')
-		room -= sum(len(x) + 1 for x in out)
-		if room < 0 and shown:
-			left += 1
-			continue
-		shown = True
-		yield from out
-	if left:
-		yield f'left out: {left} files (-c {a.chars * 4} shows more)'
+		base = next((b for b in bases if path.startswith(os.path.join(b, ''))), None)
+		files.append((name, base, text))
+	# The files of a folder come before its subfolders.
+	files.sort(key=lambda f: [(1, x) for x in f[0].split(os.sep)[:-1]] + [(0, os.path.basename(f[0]))])
+
+	def tree(detail, depth):
+		out, folded = [], {}
+		for path, base, text in files:
+			top = folder(path, base, depth) if base is not None and depth is not None else None
+			if top is not None:
+				if top not in folded:
+					folded[top] = [len(out), 0, 0]
+					out.append('')
+				folded[top][1] += 1
+				folded[top][2] += len(text.blocks)
+				continue
+			head = f'== {path} ({len(text.lines)} lines)'
+			if detail:
+				out += [head, *(label(text, b, detail > 1) for b in text.blocks)]
+			else:
+				listed = ', '.join(dict.fromkeys(b[2] for b in text.blocks))
+				out.append(f'{head}: {cut(listed)}')
+		for top, (n, count, blocks) in folded.items():
+			out[n] = f'== {os.path.join(top, "")} ({count} files, {blocks} definitions)'
+		return out
+
+	def size(lines):
+		return sum(len(x) + 1 for x in lines)
+
+	full = out = tree(2, a.depth)
+	notes = [f'! {empty} files without definitions are not listed'] if empty else []
+	if size(full) > a.chars:
+		out = tree(1, a.depth)
+		note = 'without the comments'
+		if size(out) > a.chars and len(files) > 1:
+			out, note = tree(0, a.depth), 'only the names'
+			deepest = max(p.count(os.sep) for p, _, _ in files) if a.depth is None else a.depth - 1
+			while size(out) > a.chars and deepest >= 0:
+				out, note = tree(0, deepest), f'only the names, {deepest} folder levels deep'
+				deepest -= 1
+		notes.append(f'! {note}: -c {size(full)} shows everything')
+		if size(out) > a.chars:
+			some = fit(out, a.chars)[0]
+			notes.append(f'! {len(out) - len(some)} more lines are left out')
+			out = some
+	return notes + out
 
 
 def main():
@@ -288,9 +1035,17 @@ def main():
 	ap.add_argument('-o', '--outline', action='store_true')
 	ap.add_argument('-g', '--glob', action='append', default=[], help="only files like this: -g '*.py', -g '!tests'")
 	ap.add_argument('-i', '--ignore-case', action='store_true')
-	ap.add_argument('--lines', type=int, metavar='N', help='longest block printed whole (40, -d 200, many matches 15)')
+	ap.add_argument(
+		'--lines', type=int, metavar='N', help='longest block printed whole (40, with many matches 15, -d: any)'
+	)
 	ap.add_argument('-c', type=int, dest='chars', default=12000, metavar='CHARS', help='output budget (12000)')
+	ap.add_argument('--depth', type=int, metavar='N', help='-o: folder levels to show, 1 is the files in DIR itself')
 	a = ap.parse_intermixed_args()
+	a.failed = False
+	if a.depth is not None:
+		if a.depth < 0:
+			ap.error('--depth needs 0 or more')
+		a.outline = True
 	args = a.args
 	terms = a.terms + ([] if a.outline or a.terms else args[:1])
 	rest = args if a.outline or a.terms else args[1:]
@@ -300,41 +1055,53 @@ def main():
 		ap.error(f'no such file: {odd[0]}')
 	if bad := [x for x in odd if '/' in x and re.fullmatch(r'[\w./~-]+', x)]:
 		ap.error(f'no such file: {bad[0]} (-e {bad[0]} searches for it)')
+	if special := [p for p in paths if not (os.path.isfile(p) or os.path.isdir(p))]:
+		ap.error(f'not a file or folder: {special[0]}')
 	if big := [p for p in paths if os.path.isfile(p) and os.path.getsize(p) > MAX_BYTES]:
 		ap.error(f'{big[0]} is over 20 MB: use rg')
 	terms += odd
-	if not terms and not a.outline:
+	if (not terms or '' in terms) and not a.outline:
 		ap.error('give a TERM')
+	try:
+		os.getcwd()
+	except FileNotFoundError:
+		ap.error('the working directory no longer exists')
 	paths = paths or ['.']
 	out, found = [], True
 	if a.outline:
-		out = list(outline(a, paths))
-		found = bool(out)
+		out = outline(a, paths)
+		found = any(not x.startswith('!') for x in out)
 	else:
 		notes, shown, left = find(a, terms, paths)
 		found = bool(shown)
 		out += [f'! {n}' for n in notes]
 		if a.definition and not shown and not left:
 			out.append('! no definition found: seek without -d shows the uses')
-		for path, blocks in shown.items():
-			out.append(f'== {os.path.normpath(path)}')
-			for n, (_, body) in enumerate(sorted(blocks, key=lambda b: b[0])):
-				out += ['   …'] * bool(n) + body
+		for path, lines in shown.items():
+			out.append(f'== {path}')
+			for i in sorted(lines):
+				if i - 1 not in lines and i != min(lines):
+					out.append('   …')
+				out.append(lines[i])
 		if left:
-			out.append(f'left out ({sum(map(len, left.values()))} matches; -c {a.chars * 4} shows more):')
-			for path, lines in list(left.items())[:30]:
+			out.append(f'left out ({sum(map(len, left.values()))} matches; -c {max(a.chars, 3000) * 4} shows more):')
+			listed = min(30, max(5, a.chars // 400))
+			for path, lines in list(left.items())[:listed]:
 				numbers = sorted(i + 1 for i in lines)
-				out.append(
-					f'  {os.path.normpath(path)}:{",".join(map(str, numbers[:12]))}{",…" if len(numbers) > 12 else ""}'
-				)
-			if len(left) > 30:
-				out.append(f'  … and {len(left) - 30} more files')
+				out.append(f'  {path}:{",".join(map(str, numbers[:12]))}{",…" if len(numbers) > 12 else ""}')
+			if len(left) > listed:
+				out.append(f'  … and {len(left) - listed} more files')
+	text = CONTROL.sub('\N{REPLACEMENT CHARACTER}', '\n'.join(out))
 	try:
-		print(CONTROL.sub('\N{REPLACEMENT CHARACTER}', '\n'.join(out)))
+		with open(1, 'w', encoding='utf-8', errors='backslashreplace', closefd=False) as f:
+			f.write(text + '\n' * bool(text))
 	except BrokenPipeError:
-		sys.stderr.close()
-	sys.exit(0 if found else 1)
+		pass
+	sys.exit(0 if found else 2 if a.failed else 1)
 
 
 if __name__ == '__main__':
-	main()
+	try:
+		main()
+	except KeyboardInterrupt:
+		sys.exit(130)

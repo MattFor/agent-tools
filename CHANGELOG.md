@@ -1,5 +1,36 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- `seek -o` prints the first sentence of the comment or docstring next to each definition.
+- `seek -o --depth N` prints a project as a tree. A folder N levels down becomes one line with its number of files and definitions.
+
+### Changed
+
+- `seek -o` on a large project no longer stops after the first files. When the outline is longer than the output budget, it prints only the names in each file, then only the folders. It also says which `-c` value shows everything.
+- `seek` reads Python files with Python's own parser.
+- `seek -d` prints a definition of any length whole. When it does not fit in the output budget, a note names the `-c` value that shows it.
+- `seek` exits with 2 after an error, such as a wrong `-g` pattern or a missing `rg`. Before, it exited with 1, as for no match.
+
+### Fixed
+
+- `seek` finds definitions that it missed before:
+  - C and C++: constructors with member initialisers, operators, inline bodies, signatures with `noexcept` or default values, and `typedef struct` names.
+  - JavaScript and TypeScript: arrow functions with default values, and methods with the brace on the next line.
+  - Swift, Kotlin, Ruby, Vim script, Objective-C and Go: `deinit`, `actor`, `companion object`, `def ==`, `function!`, Objective-C methods and grouped Go types.
+- `seek` no longer lists calls, match arms, object fields, Cython variables and Perl documentation as definitions.
+- `seek` prints blocks to their last line in more cases: C++ classes with `public:`, signatures over several lines, Ruby methods with `rescue` and Kotlin functions with `=`.
+- `seek -d NAME` prints only blocks with that name. Before, a function with a parameter of that name was printed too.
+- `seek -d` finds names such as `operator==`, `~Cart` and `save!`.
+- `seek` prints a line only once when a function and its class both match, and marks each matching line.
+- `seek` keeps one large block within the output budget and lists the matches that it left out.
+- `seek` says so when `-g` finds matches only in hidden or ignored files, and when it did not read all files with matches.
+- `seek` shows the right lines in a file with single carriage returns, and reads UTF-16 files.
+- `seek` no longer fails on a TOML file without tables, a file name that is not UTF-8 or a closed pipe. It refuses a named pipe or a device as PATH.
+- `seek` takes a few seconds at most on files with thousands of open braces. Before, it could take minutes.
+
 ## [1.2.0] - 11:19 CET 26-12-2026
 
 ### Added
