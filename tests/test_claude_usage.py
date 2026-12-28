@@ -128,6 +128,24 @@ class Usage(unittest.TestCase):
 		p.kill()
 		self.assertIn('raised to 300s', p.stderr.read() if p.stderr else '')
 
+	def test_all_accounts(self):
+		accts = tempfile.mkdtemp()
+		self.addCleanup(lambda: os.system(f'rm -rf {accts}'))
+		work = os.path.join(accts, 'claude', 'work')
+		os.makedirs(work)
+		with open(os.path.join(work, '.credentials.json'), 'w') as f:
+			json.dump({'claudeAiOauth': {'accessToken': 'sekrit2'}}, f)
+		env = {**self.env(), 'AGENT_ACCOUNTS_DIR': accts}
+		r = subprocess.run([sys.executable, BIN, '--all'], check=False, capture_output=True, text=True, env=env)
+		self.assertEqual(r.returncode, 0, r.stderr)
+		self.assertIn('[default]', r.stdout)
+		self.assertIn('[work]', r.stdout)
+		r_one = subprocess.run(
+			[sys.executable, BIN, '--account', 'work'], check=False, capture_output=True, text=True, env=env
+		)
+		self.assertEqual(r_one.returncode, 0, r_one.stderr)
+		self.assertIn('5h', r_one.stdout)
+
 
 if __name__ == '__main__':
 	unittest.main()

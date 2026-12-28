@@ -296,6 +296,50 @@ class Transcript(unittest.TestCase):
 		self.assertIn('--- command\nnpm test', full)
 		self.assertIn('no session', self.run_t('show', 'ffffffff').stderr)
 
+	def test_extra_account_transcripts(self):
+		accts = tempfile.mkdtemp()
+		self.addCleanup(shutil.rmtree, accts)
+		esid = 'eeeeeeee-1111-2222-3333-444444444444'
+		jsonl(
+			f'{accts}/claude/work/projects/-work/{esid}.jsonl',
+			[
+				{
+					'type': 'user',
+					'timestamp': '2026-11-22T10:00:00.000Z',
+					'cwd': '/work',
+					'message': {'role': 'user', 'content': 'second account work'},
+				}
+			],
+		)
+		env = {
+			**os.environ,
+			'HOME': f'{self.d}/home',
+			'CLAUDE_CONFIG_DIR': f'{self.d}/claude',
+			'CODEX_HOME': f'{self.d}/codex',
+			'COPILOT_HOME': f'{self.d}/copilot',
+			'VIBE_HOME': f'{self.d}/vibe',
+			'AGENT_ACCOUNTS_DIR': accts,
+			'TZ': 'UTC',
+		}
+		env.pop('CLAUDE_CODE_SESSION_ID', None)
+		r = subprocess.run(
+			[sys.executable, BIN, 'sessions', '-a', 'claude'], capture_output=True, text=True, env=env, check=False
+		)
+		self.assertIn('second account work', r.stdout)
+		r_only = subprocess.run(
+			[sys.executable, BIN, 'sessions', '-a', 'claude', '--account', 'work'],
+			capture_output=True,
+			text=True,
+			env=env,
+			check=False,
+		)
+		self.assertIn('second account work', r_only.stdout)
+		self.assertNotIn('deploy the site', r_only.stdout)
+		r_show = subprocess.run(
+			[sys.executable, BIN, 'show', 'eeeeeeee'], capture_output=True, text=True, env=env, check=False
+		)
+		self.assertIn('second account work', r_show.stdout)
+
 
 class ControlCharacters(unittest.TestCase):
 	"""Escape sequences stored in a transcript (OSC 52 sets the clipboard in tmux) must not reach the terminal."""

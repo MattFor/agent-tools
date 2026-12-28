@@ -32,24 +32,83 @@ HOME = os.path.expanduser('~')
 CLAUDE = os.environ.get('CLAUDE_CONFIG_DIR') or f'{HOME}/.claude'
 CODEX = os.environ.get('CODEX_HOME') or f'{HOME}/.codex'
 COPILOT = os.environ.get('COPILOT_HOME') or f'{HOME}/.copilot'
-ANTIGRAVITY = f'{HOME}/.gemini/antigravity-cli/brain'
+ANTIGRAVITY = (
+	f'{os.environ["ANTIGRAVITY_APP_DATA_DIR"]}/brain'
+	if os.environ.get('ANTIGRAVITY_APP_DATA_DIR')
+	else (
+		f'{os.environ["ANTIGRAVITY_GEMINI_DIR"]}/antigravity-cli/brain'
+		if os.environ.get('ANTIGRAVITY_GEMINI_DIR')
+		else f'{HOME}/.gemini/antigravity-cli/brain'
+	)
+)
 CURSOR = f'{HOME}/.cursor/projects'
-GROK = f'{HOME}/.grok/agent-host/projects'  # the unified CLI (agent-host) writes here since 2026-12-01
+GROK = (
+	f'{os.environ["GROK_HOME"]}/agent-host/projects'
+	if os.environ.get('GROK_HOME')
+	else f'{HOME}/.grok/agent-host/projects'
+)  # the unified CLI (agent-host) writes here since 2026-12-01
 VIBE = os.environ.get('VIBE_HOME') or f'{HOME}/.vibe'
-ROOTS = {
-	'claude': f'{CLAUDE}/projects',
-	'codex': f'{CODEX}/sessions',
-	'copilot': f'{COPILOT}/session-state',
-	'antigravity': ANTIGRAVITY,
-	'cursor': [CURSOR, GROK],
-	'vibe': f'{VIBE}/logs/session/unified',
-}
+
+
+def _accounts_root():
+	raw = os.environ.get('AGENT_ACCOUNTS_DIR')
+	if raw:
+		return os.path.abspath(os.path.expanduser(raw))
+	xdg = os.environ.get('XDG_CONFIG_HOME') or f'{HOME}/.config'
+	return os.path.abspath(f'{xdg}/agent-accounts')
+
+
+def _extra_roots(agent):
+	"""Return [(account_name, transcript_root_dir), ...] for extra accounts."""
+	key = 'agy' if agent == 'antigravity' else agent
+	base = os.path.join(_accounts_root(), key)
+	if not os.path.isdir(base):
+		return []
+	suffix = {
+		'claude': 'projects',
+		'codex': 'sessions',
+		'copilot': 'session-state',
+		'antigravity': 'antigravity-cli/brain',
+		'cursor': 'agent-host/projects',
+		'vibe': 'logs/session/unified',
+	}[agent]
+	out = []
+	for entry in sorted(os.listdir(base)):
+		if entry.startswith('.'):
+			continue
+		d = os.path.join(base, entry)
+		if os.path.isdir(d):
+			out.append((entry, os.path.join(d, suffix)))
+	return out
+
+
+def _build_roots():
+	base = {
+		'claude': [('default', f'{CLAUDE}/projects')],
+		'codex': [('default', f'{CODEX}/sessions')],
+		'copilot': [('default', f'{COPILOT}/session-state')],
+		'antigravity': [('default', ANTIGRAVITY)],
+		'cursor': [('default', CURSOR), ('default', GROK)],
+		'vibe': [('default', f'{VIBE}/logs/session/unified')],
+	}
+	for a in list(base):
+		seen = {os.path.abspath(r) for _, r in base[a]}
+		for acct, r in _extra_roots(a):
+			ar = os.path.abspath(r)
+			if ar not in seen:
+				seen.add(ar)
+				base[a].append((acct, r))
+	return base
+
+
+ACCOUNT_ROOTS = _build_roots()
+ROOTS = {a: [r for _, r in rs] for a, rs in ACCOUNT_ROOTS.items()}
 UUID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
 NOISE = ('<system-reminder>', '<local-command-', '<task-notification>')
 CONTROL = re.compile(r'[\x00-\x08\x0b-\x1f\x7f-\x9f]')
 
 
-def files(agent=None):
+def files(agent=None, account=None):
 	"""Yield (agent, session id, path) for every transcript file, newest first."""
 	out = []
 	pats = {
@@ -61,10 +120,12 @@ def files(agent=None):
 		# A Vibe session is a folder; CURRENT names its newest snapshot.
 		'vibe': '*/CURRENT',
 	}
-	for a, roots in ROOTS.items():
+	for a, roots in ACCOUNT_ROOTS.items():
 		if agent and a != agent:
 			continue
-		for root in [roots] if isinstance(roots, str) else roots:
+		for acct, root in roots:
+			if account and acct != account:
+				continue
 			for p in glob.glob(f'{root}/{pats[a]}', recursive=True):
 				if not os.path.exists(p):
 					continue  # a dangling link, or removed meanwhile
@@ -121,7 +182,7 @@ def events(agent, path):
 		return
 	parse, last = parsers[agent], ''
 	if agent == 'cursor':
-		m = re.search(r'/(?:\.cursor|\.grok/agent-host)/projects/([^/]+)/', path)
+		m = re.search(r'/(?:\.cursor|agent-host)/projects/([^/]+)/', path)
 		if m:
 			yield {'t': '', 'role': 'cwd', 'text': unslug(m.group(1)) or '/' + m.group(1).replace('-', '/')}
 	with open(path, errors='replace') as f:
@@ -420,9 +481,9 @@ def resolve(prefix):
 	return sorted([*main.values(), *subs], key=lambda f: ('/subagents/' in f[2], f[2]))
 
 
-def candidates(terms, regex, agent):
+def candidates(terms, regex, agent, account=None):
 	"""Files that can contain the first plain term (grep -l is far faster than parsing every line)."""
-	all_files = files(agent)
+	all_files = files(agent, account)
 	# The files hold JSON, once or twice encoded, where a quote or a backslash looks different: grep for the longest
 	# part of the term without them.
 	plain = '' if regex or not terms else max(re.split(r'["\\\x00-\x1f]+', terms[0]), key=len)
@@ -430,10 +491,10 @@ def candidates(terms, regex, agent):
 		return all_files
 	roots = [
 		r
-		for a, rs in ROOTS.items()
+		for a, rs in ACCOUNT_ROOTS.items()
 		if not agent or a == agent
-		for r in (rs if isinstance(rs, list) else [rs])
-		if os.path.isdir(r)
+		for acct, r in rs
+		if (not account or acct == account) and os.path.isdir(r)
 	]
 	if not roots:
 		return []
@@ -452,7 +513,7 @@ def cmd_find(a):
 	pats = [re.compile(t if a.regex else re.escape(t), re.IGNORECASE) for t in a.terms]
 	me = '' if a.self else os.environ.get('CLAUDE_CODE_SESSION_ID', '')
 	shown, seen = 0, set()
-	for agent, sid, path in candidates(a.terms, a.regex, a.agent):
+	for agent, sid, path in candidates(a.terms, a.regex, a.agent, a.account):
 		if (me and sid == me) or (a.since and os.path.getmtime(path) < a.since_ts):
 			continue
 		info = None
@@ -486,7 +547,7 @@ def cmd_find(a):
 def cmd_sessions(a):
 	seen, shown = set(), 0
 	until = datetime.fromisoformat(a.at).timestamp() if a.at else None
-	for agent, sid, path in files(a.agent):
+	for agent, sid, path in files(a.agent, a.account):
 		if sid in seen or '/subagents/' in path:
 			continue
 		seen.add(sid)
@@ -571,6 +632,7 @@ def main():
 	agents = ['claude', 'codex', 'copilot', 'antigravity', 'cursor', 'vibe']
 	p = sp.add_parser('sessions')
 	p.add_argument('-a', '--agent', choices=agents)
+	p.add_argument('--account')
 	p.add_argument('-p', '--proj')
 	p.add_argument('-n', type=int)
 	p.add_argument('--since', type=when, help='YYYY-MM-DD[ HH:MM]: sessions written since then (all of them unless -n)')
@@ -584,6 +646,7 @@ def main():
 	p.add_argument('--role', choices=['user', 'assistant', 'tool', 'result'])
 	p.add_argument('--since', type=when, help='YYYY-MM-DD')
 	p.add_argument('-a', '--agent', choices=agents)
+	p.add_argument('--account')
 	p.add_argument('-p', '--proj')
 	p.add_argument('-n', type=int, default=30)
 	p.add_argument('-w', '--width', type=int, default=200)

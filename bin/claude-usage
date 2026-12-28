@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """claude-usage: print how much of the Claude subscription limits is used, from Claude Code's own login.
 
-	claude-usage [--json] [--fail-above N] [--watch SECS]
+	claude-usage [--account NAME | --all] [--json] [--fail-above N] [--watch SECS]
 
 One line per window: name (5h, 7d, plus model-specific ones such as "opus 7d"), percent used, reset time in local
 time and "in Xh Ym". Reads the OAuth token from ~/.claude/.credentials.json ($CLAUDE_CONFIG_DIR/.credentials.json)
 and asks api.anthropic.com/api/oauth/usage; the token is never printed. $CLAUDE_USAGE_URL replaces that URL with one
 on this machine (for tests).
---json prints the raw response instead. --fail-above N exits 1 when any window is at or above N percent: use it
-before starting many agents, or to pace work against the 5-hour and weekly limits.
+--account NAME checks a named account under $AGENT_ACCOUNTS_DIR/claude/NAME (default ~/.config/agent-accounts).
+--all checks every configured Claude account. --json prints the raw response instead.
+--fail-above N exits 1 when any window is at or above N percent (with --all, when every checked account is).
 --watch SECS repeats and prints again only when a window changes. The endpoint rate-limits frequent polling, so
 SECS is raised to 300 when lower; a 429 waits for its Retry-After if that is longer. Stops on exit 1 or 2.
 
@@ -37,8 +38,54 @@ class Fail(Exception):
 		self.code, self.wait = code, wait
 
 
-def token():
-	base = os.environ.get('CLAUDE_CONFIG_DIR') or os.path.expanduser('~/.claude')
+def accounts_root():
+	raw = os.environ.get('AGENT_ACCOUNTS_DIR')
+	if raw:
+		return os.path.abspath(os.path.expanduser(raw))
+	xdg = os.environ.get('XDG_CONFIG_HOME') or os.path.expanduser('~/.config')
+	return os.path.abspath(os.path.join(xdg, 'agent-accounts'))
+
+
+def list_claude_accounts():
+	default_dir = os.environ.get('CLAUDE_CONFIG_DIR') or os.path.expanduser('~/.claude')
+	out = [('default', default_dir)]
+	root = accounts_root()
+	seen = {'default'}
+	try:
+		with open(os.path.join(root, 'accounts.json')) as f:
+			roster = json.load(f)
+		order = ((roster.get('agents') or {}).get('claude') or {}).get('order') or []
+		for name in order:
+			if isinstance(name, str) and name not in seen:
+				d = os.path.join(root, 'claude', name)
+				if os.path.isdir(d):
+					seen.add(name)
+					out.append((name, d))
+	except (OSError, ValueError, AttributeError):
+		pass
+	cdir = os.path.join(root, 'claude')
+	if os.path.isdir(cdir):
+		for entry in sorted(os.listdir(cdir)):
+			d = os.path.join(cdir, entry)
+			if entry not in seen and not entry.startswith('.') and os.path.isdir(d):
+				seen.add(entry)
+				out.append((entry, d))
+	return out
+
+
+def resolve_dir(account=None):
+	if not account:
+		return os.environ.get('CLAUDE_CONFIG_DIR') or os.path.expanduser('~/.claude')
+	if account == 'default':
+		return os.path.expanduser('~/.claude')
+	d = os.path.join(accounts_root(), 'claude', account)
+	if not os.path.isdir(d):
+		raise Fail(f'unknown Claude account {account!r}: {d} does not exist', 2)
+	return d
+
+
+def token(base=None):
+	base = base or os.environ.get('CLAUDE_CONFIG_DIR') or os.path.expanduser('~/.claude')
 	for name in ('.credentials.json', '.credentials'):
 		try:
 			with open(os.path.join(base, name)) as f:
@@ -49,14 +96,14 @@ def token():
 	raise Fail(f'no Claude login found in {base}: run claude and log in', 2)
 
 
-def fetch():
+def fetch(base=None):
 	url = os.environ.get('CLAUDE_USAGE_URL') or URL
 	# The login token goes along, so no variable may send it to another host.
 	if url != URL and urllib.parse.urlsplit(url).hostname not in ('127.0.0.1', 'localhost', '::1'):
 		raise Fail('CLAUDE_USAGE_URL must point at this machine', 2)
 	req = urllib.request.Request(
 		url,
-		headers={'Authorization': 'Bearer ' + token(), 'anthropic-beta': 'oauth-2025-04-20'},
+		headers={'Authorization': 'Bearer ' + token(base), 'anthropic-beta': 'oauth-2025-04-20'},
 	)
 	try:
 		with urllib.request.urlopen(req, timeout=10) as r:
@@ -120,6 +167,8 @@ def main():
 		description=(__doc__ or '').split('\n')[0], formatter_class=argparse.RawDescriptionHelpFormatter
 	)
 	ap.epilog = (__doc__ or '').split('\n', 2)[2]
+	ap.add_argument('--account', '-a', metavar='NAME', help='check one named Claude account')
+	ap.add_argument('--all', action='store_true', help='check every configured Claude account')
 	ap.add_argument('--json', action='store_true', help='print the raw response')
 	ap.add_argument('--fail-above', type=float, metavar='N', help='exit 1 when any window is at or above N percent')
 	ap.add_argument('--watch', type=float, metavar='SECS', help=f'repeat, printing on change (at least {MIN_WATCH})')
@@ -129,11 +178,46 @@ def main():
 			f'claude-usage: --watch raised to {MIN_WATCH}s (the endpoint rate-limits faster polling)', file=sys.stderr
 		)
 		a.watch = MIN_WATCH
+	if a.all:
+		accts = list_claude_accounts()
+		results = {}
+		blocks = []
+		all_over = True
+		checked = 0
+		last_err = 2
+		for name, base in accts:
+			try:
+				u = fetch(base)
+				ws = windows(u)
+				checked += 1
+				results[name] = u
+				over = a.fail_above is not None and any(w[1] >= a.fail_above for w in ws)
+				if not over:
+					all_over = False
+				body = '\n'.join('  ' + ln for ln in (render(ws, time.time()) or ['no usage windows reported']))
+				blocks.append(f'[{name}]\n{body}')
+			except Fail as e:
+				last_err = e.code
+				results[name] = {'error': str(e)}
+				blocks.append(f'[{name}]\n  {e}')
+		if a.json:
+			print(json.dumps(results, indent=2))
+		else:
+			print('\n'.join(blocks))
+		if checked == 0:
+			sys.exit(last_err)
+		sys.exit(1 if (a.fail_above is not None and all_over) else 0)
+	base = None
+	try:
+		base = resolve_dir(a.account)
+	except Fail as e:
+		print(f'claude-usage: {e}', file=sys.stderr)
+		sys.exit(e.code)
 	last, rc = None, 0
 	while True:
 		wait = a.watch or 0
 		try:
-			u = fetch()
+			u = fetch(base)
 			ws = windows(u)
 			shown = u if a.json else [(w[0], w[1], w[2]) for w in ws]
 			if shown != last:

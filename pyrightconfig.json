@@ -1,5 +1,6 @@
 {
   "include": [
+    "bin/agent-accounts",
     "bin/check",
     "bin/claude-usage",
     "bin/droid",

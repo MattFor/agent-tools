@@ -1,0 +1,2510 @@
+#!/usr/bin/env python3
+"""agent-accounts: manage and auto-select multiple accounts across coding agent CLIs.
+
+	agent-accounts ls [AGENT] [--json]                        list accounts and cached quota state
+	agent-accounts add AGENT NAME [--label TEXT] [--login]    create an isolated account and link shared config
+	agent-accounts rm AGENT NAME [--delete-data]              unregister an account (optionally delete its folder)
+	agent-accounts login AGENT NAME [--oidc]                  sign in inside that account's isolated environment
+	agent-accounts order AGENT NAME...                        set priority order for auto-selection
+	agent-accounts enable|disable AGENT NAME                  include or skip an account in auto-selection
+	agent-accounts status [AGENT] [--account NAME] [--refresh] [--json]
+	                                                          check quota windows and usage credits
+	agent-accounts env AGENT [--account NAME|--auto] [--session ID] [--continue --cwd DIR] [--model M] [--sh|--json]
+	                                                          resolve account environment variables
+	agent-accounts exec AGENT [--account NAME] [--retry-on-limit] [--quiet] [--] CMD...
+	                                                          run a command in the selected account environment
+	agent-accounts dirs AGENT [--extra-only]                  print account config directories, one per line
+	agent-accounts sync [AGENT]                               sync shared config links and file-store isolation
+	agent-accounts pick AGENT [--refresh]                     print tab-separated fzf rows with quota status
+	agent-accounts mark-exhausted AGENT NAME [--until SPEC] [--reason TEXT]
+	agent-accounts clear AGENT [NAME]                         clear cached exhaustion state
+
+Agents: claude, codex, copilot, cursor (grok/agent), agy (antigravity), vibe.
+Extra accounts live in $AGENT_ACCOUNTS_DIR/<agent>/<name> (default ~/.config/agent-accounts).
+Auto-selection keeps the first usable account in priority order and switches only when an account is
+completely out of quota with no remaining usage credits.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import fcntl
+import glob
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import UTC, datetime
+from typing import Any
+
+AGENTS = ('claude', 'codex', 'copilot', 'cursor', 'agy', 'vibe')
+ALIASES = {
+	'claude': 'claude',
+	'claude-code': 'claude',
+	'codex': 'codex',
+	'copilot': 'copilot',
+	'gh-copilot': 'copilot',
+	'cursor': 'cursor',
+	'grok': 'cursor',
+	'agent': 'cursor',
+	'cursor-agent': 'cursor',
+	'agy': 'agy',
+	'antigravity': 'agy',
+	'vibe': 'vibe',
+	'mistral-vibe': 'vibe',
+}
+DEFAULT_REL = {
+	'claude': '.claude',
+	'codex': '.codex',
+	'copilot': '.copilot',
+	'cursor': '.grok',
+	'agy': '.gemini',
+	'vibe': '.vibe',
+}
+UNSET_VARS = {
+	'claude': (
+		'CLAUDE_CONFIG_DIR',
+		'AGENT_ACCOUNT',
+		'ANTHROPIC_BASE_URL',
+		'ANTHROPIC_AUTH_TOKEN',
+		'ANTHROPIC_MODEL',
+		'ANTHROPIC_DEFAULT_OPUS_MODEL',
+		'ANTHROPIC_DEFAULT_SONNET_MODEL',
+		'ANTHROPIC_DEFAULT_HAIKU_MODEL',
+		'ANTHROPIC_SMALL_FAST_MODEL',
+		'CLAUDE_CODE_SUBAGENT_MODEL',
+		'API_TIMEOUT_MS',
+		'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC',
+	),
+	'codex': ('CODEX_HOME', 'AGENT_ACCOUNT'),
+	'copilot': ('COPILOT_HOME', 'GH_CONFIG_DIR', 'AGENT_ACCOUNT'),
+	'cursor': ('GROK_HOME', 'CURSOR_CONFIG_DIR', 'AGENT_ACCOUNT'),
+	'agy': (
+		'ANTIGRAVITY_GEMINI_DIR',
+		'ANTIGRAVITY_APP_DATA_DIR',
+		'AGY_CLI_FORCE_FILE_TOKEN_STORAGE',
+		'AGENT_ACCOUNT',
+	),
+	'vibe': ('VIBE_HOME', 'VIBE_TOKEN_STORE', 'AGENT_ACCOUNT'),
+}
+DEEPSEEK_DEFAULTS = {
+	'ANTHROPIC_BASE_URL': 'https://api.deepseek.com/anthropic',
+	'ANTHROPIC_MODEL': 'deepseek-flash[1m]',
+	'ANTHROPIC_DEFAULT_OPUS_MODEL': 'deepseek-v4-pro[1m]',
+	'ANTHROPIC_DEFAULT_SONNET_MODEL': 'deepseek-flash[1m]',
+	'ANTHROPIC_DEFAULT_HAIKU_MODEL': 'deepseek-flash',
+	'ANTHROPIC_SMALL_FAST_MODEL': 'deepseek-flash',
+	'CLAUDE_CODE_SUBAGENT_MODEL': 'deepseek-flash',
+	'API_TIMEOUT_MS': '600000',
+	'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC': '1',
+}
+SECRET_ENV_KEYS = {
+	'ANTHROPIC_AUTH_TOKEN',
+	'ANTHROPIC_API_KEY',
+	'CLAUDE_CODE_OAUTH_TOKEN',
+	'CODEX_API_KEY',
+	'OPENAI_API_KEY',
+	'CODEX_ACCESS_TOKEN',
+	'COPILOT_GITHUB_TOKEN',
+	'GH_TOKEN',
+	'GITHUB_TOKEN',
+	'XAI_API_KEY',
+	'CURSOR_API_KEY',
+	'CURSOR_AUTH_TOKEN',
+	'MISTRAL_API_KEY',
+	'DEEPSEEK_API_KEY',
+	'AGY_LLM_GATEWAY_API_KEY',
+}
+NAME_RE = re.compile(r'^[a-z0-9][a-z0-9._-]{0,47}$')
+LIMIT_RE = re.compile(
+	r'RESOURCE_EXHAUSTED|(monthly|daily|weekly) quota|quota (exceeded|exhausted|reached)'
+	r'|usage limit|out of usage|requires a plan upgrade|credit balance is too low'
+	r'|hit [a-z]+ limit|rate_limit_error|exceeded.*quota',
+	re.IGNORECASE,
+)
+CLAUDE_SHORT = {'five_hour': '5h', 'seven_day': '7d', 'session': '5h', 'weekly': '7d'}
+CLAUDE_GENERAL_GROUPS = {'session', 'weekly', 'five_hour', 'seven_day'}
+LOCAL_HOSTS = {'127.0.0.1', 'localhost', '::1'}
+DEFAULT_TTL = 300
+DEFAULT_COOLDOWN = 1800
+
+
+def home_dir() -> str:
+	return os.path.expanduser('~')
+
+
+def xdg_config_home() -> str:
+	return os.environ.get('XDG_CONFIG_HOME') or os.path.join(home_dir(), '.config')
+
+
+def xdg_state_home() -> str:
+	return os.environ.get('XDG_STATE_HOME') or os.path.join(home_dir(), '.local', 'state')
+
+
+def accounts_root() -> str:
+	raw = os.environ.get('AGENT_ACCOUNTS_DIR')
+	if raw:
+		return os.path.abspath(os.path.expanduser(raw))
+	return os.path.abspath(os.path.join(xdg_config_home(), 'agent-accounts'))
+
+
+def roster_path() -> str:
+	return os.path.join(accounts_root(), 'accounts.json')
+
+
+def state_path() -> str:
+	raw = os.environ.get('AGENT_ACCOUNTS_STATE')
+	if raw:
+		return os.path.abspath(os.path.expanduser(raw))
+	return os.path.abspath(os.path.join(xdg_state_home(), 'agent-accounts', 'state.json'))
+
+
+def cache_ttl() -> int:
+	try:
+		return max(0, int(os.environ.get('AGENT_ACCOUNTS_TTL', str(DEFAULT_TTL))))
+	except ValueError:
+		return DEFAULT_TTL
+
+
+def canonical_agent(name: str) -> str:
+	key = ALIASES.get(name.strip().lower())
+	if not key:
+		raise SystemExit(f'agent-accounts: unknown agent {name!r} (expected: {", ".join(AGENTS)})')
+	return key
+
+
+def validate_account_name(name: str, *, allow_default: bool = False) -> str:
+	if name == 'default':
+		if allow_default:
+			return name
+		raise SystemExit("agent-accounts: 'default' is reserved for the standard home directory")
+	if not NAME_RE.fullmatch(name):
+		raise SystemExit(f'agent-accounts: invalid account name {name!r} (use lowercase letters, digits, -, _, .)')
+	return name
+
+
+def account_dir(agent: str, name: str) -> str:
+	if name == 'default':
+		return os.path.abspath(os.path.join(home_dir(), DEFAULT_REL[agent]))
+	return os.path.abspath(os.path.join(accounts_root(), agent, name))
+
+
+def read_json(path: str, default: Any) -> Any:
+	try:
+		with open(path, encoding='utf-8') as f:
+			return json.load(f)
+	except (OSError, ValueError):
+		return default
+
+
+def strip_jsonc(text: str) -> str:
+	out = []
+	in_str = False
+	esc = False
+	i = 0
+	n = len(text)
+	while i < n:
+		c = text[i]
+		if in_str:
+			out.append(c)
+			if esc:
+				esc = False
+			elif c == '\\':
+				esc = True
+			elif c == '"':
+				in_str = False
+			i += 1
+			continue
+		if c == '"':
+			in_str = True
+			out.append(c)
+			i += 1
+		elif c == '/' and i + 1 < n and text[i + 1] == '/':
+			i += 2
+			while i < n and text[i] != '\n':
+				i += 1
+		elif c == '/' and i + 1 < n and text[i + 1] == '*':
+			i += 2
+			while i + 1 < n and not (text[i] == '*' and text[i + 1] == '/'):
+				i += 1
+			i += 2
+		else:
+			out.append(c)
+			i += 1
+	return ''.join(out)
+
+
+def read_jsonc(path: str, default: Any) -> Any:
+	try:
+		with open(path, encoding='utf-8') as f:
+			return json.loads(strip_jsonc(f.read()))
+	except (OSError, ValueError):
+		return default
+
+
+def write_json_atomic(path: str, data: Any, mode: int = 0o600) -> None:
+	parent = os.path.dirname(path)
+	os.makedirs(parent, exist_ok=True)
+	target = os.path.realpath(path) if os.path.islink(path) else path
+	os.makedirs(os.path.dirname(target), exist_ok=True)
+	fd, tmp = tempfile.mkstemp(prefix='.tmp-', dir=os.path.dirname(target))
+	try:
+		os.fchmod(fd, mode)
+		with os.fdopen(fd, 'w', encoding='utf-8') as f:
+			json.dump(data, f, indent=2, sort_keys=True)
+			f.write('\n')
+		os.replace(tmp, target)
+	except BaseException:
+		with contextlib.suppress(OSError):
+			os.unlink(tmp)
+		raise
+
+
+def load_roster() -> dict[str, Any]:
+	data = read_json(roster_path(), {})
+	if not isinstance(data, dict):
+		return {'version': 1, 'agents': {}}
+	agents = data.get('agents')
+	if not isinstance(agents, dict):
+		agents = {}
+	return {'version': 1, 'agents': agents}
+
+
+def save_roster(data: dict[str, Any]) -> None:
+	write_json_atomic(roster_path(), data, mode=0o644)
+
+
+@contextlib.contextmanager
+def state_lock():
+	p = state_path()
+	os.makedirs(os.path.dirname(p), exist_ok=True)
+	lock_file = p + '.lock'
+	fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
+	try:
+		fcntl.flock(fd, fcntl.LOCK_EX)
+		yield
+	finally:
+		with contextlib.suppress(OSError):
+			fcntl.flock(fd, fcntl.LOCK_UN)
+		os.close(fd)
+
+
+def load_state() -> dict[str, Any]:
+	data = read_json(state_path(), {})
+	return data if isinstance(data, dict) else {}
+
+
+def save_state(data: dict[str, Any]) -> None:
+	write_json_atomic(state_path(), data, mode=0o600)
+
+
+def update_state_entry(agent: str, name: str, patch: dict[str, Any]) -> dict[str, Any]:
+	with state_lock():
+		st = load_state()
+		by_agent = st.setdefault(agent, {})
+		if not isinstance(by_agent, dict):
+			by_agent = {}
+			st[agent] = by_agent
+		cur = by_agent.get(name)
+		if not isinstance(cur, dict):
+			cur = {}
+		cur.update(patch)
+		by_agent[name] = cur
+		save_state(st)
+		return dict(cur)
+
+
+def get_state_entry(agent: str, name: str) -> dict[str, Any]:
+	st = load_state()
+	by_agent = st.get(agent)
+	if isinstance(by_agent, dict) and isinstance(by_agent.get(name), dict):
+		return dict(by_agent[name])
+	return {}
+
+
+def list_accounts(agent: str) -> list[dict[str, Any]]:
+	roster = load_roster()
+	cfg = roster['agents'].get(agent)
+	if not isinstance(cfg, dict):
+		cfg = {}
+	raw_order = cfg.get('order') if isinstance(cfg.get('order'), list) else []
+	meta = cfg.get('accounts') if isinstance(cfg.get('accounts'), dict) else {}
+
+	ordered: list[str] = []
+	for n in raw_order:
+		if isinstance(n, str) and (n == 'default' or NAME_RE.fullmatch(n)) and n not in ordered:
+			ordered.append(n)
+	if 'default' not in ordered:
+		ordered.insert(0, 'default')
+	for n in sorted(meta):
+		if isinstance(n, str) and (n == 'default' or NAME_RE.fullmatch(n)) and n not in ordered:
+			ordered.append(n)
+
+	disk_dir = os.path.join(accounts_root(), agent)
+	if os.path.isdir(disk_dir):
+		for entry in sorted(os.listdir(disk_dir)):
+			full = os.path.join(disk_dir, entry)
+			if entry != 'default' and NAME_RE.fullmatch(entry) and os.path.isdir(full) and entry not in ordered:
+				ordered.append(entry)
+
+	out = []
+	for name in ordered:
+		info = meta.get(name) if isinstance(meta.get(name), dict) else {}
+		d = account_dir(agent, name)
+		extra_env = info.get('env') if isinstance(info.get('env'), dict) else {}
+		provider = str(info.get('provider') or '')
+		if not provider and agent == 'claude' and os.path.isfile(os.path.join(d, '.provider')):
+			with contextlib.suppress(OSError), open(os.path.join(d, '.provider'), encoding='utf-8') as f:
+				provider = f.read().strip()
+		out.append(
+			{
+				'agent': agent,
+				'name': name,
+				'dir': d,
+				'is_default': name == 'default',
+				'exists': os.path.isdir(d),
+				'enabled': info.get('enabled', True) is not False,
+				'label': str(info.get('label') or ''),
+				'provider': provider or ('anthropic' if agent == 'claude' else ''),
+				'base_url': str(info.get('base_url') or ''),
+				'model': str(info.get('model') or ''),
+				'extra_env': {str(k): str(v) for k, v in extra_env.items()},
+			}
+		)
+	return out
+
+
+def read_secret_env_var(var_name: str) -> str | None:
+	val = os.environ.get(var_name)
+	if val:
+		return val.strip()
+	secrets = os.path.join(xdg_config_home(), 'secrets', 'env')
+	try:
+		with open(secrets, encoding='utf-8') as f:
+			pat = re.compile(rf'^\s*(?:export\s+)?{re.escape(var_name)}\s*=\s*(.*)$')
+			for line in f:
+				m = pat.match(line)
+				if m:
+					raw = m.group(1).strip()
+					if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ("'", '"'):
+						raw = raw[1:-1]
+					if raw:
+						return raw
+	except OSError:
+		pass
+	return None
+
+
+def claude_provider_key(acct: dict[str, Any]) -> str | None:
+	key_file = os.path.join(acct['dir'], '.api-key')
+	try:
+		with open(key_file, encoding='utf-8') as f:
+			val = f.read().strip()
+		if val:
+			return val
+	except OSError:
+		pass
+	provider = acct.get('provider') or ''
+	if provider == 'deepseek':
+		return read_secret_env_var('DEEPSEEK_API_KEY')
+	return (acct.get('extra_env') or {}).get('ANTHROPIC_AUTH_TOKEN')
+
+
+def redact_env(env: dict[str, str]) -> dict[str, str]:
+	return {k: v for k, v in env.items() if k not in SECRET_ENV_KEYS}
+
+
+def env_for_account(
+	agent: str, acct: dict[str, Any], *, include_secrets: bool = False
+) -> tuple[dict[str, str], list[str]]:
+	name = acct['name']
+	d = acct['dir']
+	extra_env = acct.get('extra_env') or {}
+	if name == 'default':
+		env = dict(extra_env)
+		if not include_secrets:
+			env = redact_env(env)
+		return env, list(UNSET_VARS[agent])
+	env: dict[str, str] = {}
+	unset: list[str] = []
+	if agent == 'claude':
+		env['CLAUDE_CONFIG_DIR'] = d
+		provider = acct.get('provider') or 'anthropic'
+		if provider == 'deepseek':
+			env.update(DEEPSEEK_DEFAULTS)
+			if acct.get('base_url'):
+				env['ANTHROPIC_BASE_URL'] = acct['base_url']
+			if acct.get('model'):
+				env['ANTHROPIC_MODEL'] = acct['model']
+			unset.extend(['ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN'])
+			if include_secrets:
+				key = claude_provider_key(acct)
+				if key:
+					env['ANTHROPIC_AUTH_TOKEN'] = key
+		elif provider == 'custom' or acct.get('base_url'):
+			if acct.get('base_url'):
+				env['ANTHROPIC_BASE_URL'] = acct['base_url']
+			if acct.get('model'):
+				env['ANTHROPIC_MODEL'] = acct['model']
+			env['CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC'] = '1'
+			unset.extend(['ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN'])
+			if include_secrets:
+				key = claude_provider_key(acct)
+				if key:
+					env['ANTHROPIC_AUTH_TOKEN'] = key
+		else:
+			unset.extend(k for k in UNSET_VARS['claude'] if k not in ('CLAUDE_CONFIG_DIR', 'AGENT_ACCOUNT'))
+	elif agent == 'codex':
+		env['CODEX_HOME'] = d
+	elif agent == 'copilot':
+		env['COPILOT_HOME'] = d
+		env['GH_CONFIG_DIR'] = os.path.join(d, 'gh')
+	elif agent == 'cursor':
+		env['GROK_HOME'] = d
+		env['CURSOR_CONFIG_DIR'] = os.path.join(d, 'cursor')
+	elif agent == 'agy':
+		env['ANTIGRAVITY_GEMINI_DIR'] = d
+		env['ANTIGRAVITY_APP_DATA_DIR'] = os.path.join(d, 'antigravity-cli')
+		env['AGY_CLI_FORCE_FILE_TOKEN_STORAGE'] = '1'
+	elif agent == 'vibe':
+		env['VIBE_HOME'] = d
+		env['VIBE_TOKEN_STORE'] = 'file'
+	env['AGENT_ACCOUNT'] = name
+	env.update(extra_env)
+	if not include_secrets:
+		env = redact_env(env)
+	return env, unset
+
+
+def apply_env(base: dict[str, str], set_vars: dict[str, str], unset_vars: list[str]) -> dict[str, str]:
+	out = dict(base)
+	for k in unset_vars:
+		out.pop(k, None)
+	out.update(set_vars)
+	return out
+
+
+def has_local_login(agent: str, acct: dict[str, Any]) -> bool:
+	d = acct['dir']
+	extra = acct.get('extra_env') or {}
+	if not os.path.isdir(d):
+		return False
+	if agent == 'claude':
+		provider = acct.get('provider') or 'anthropic'
+		if provider == 'deepseek' or provider == 'custom' or acct.get('base_url'):
+			return claude_provider_key(acct) is not None
+		if extra.get('CLAUDE_CODE_OAUTH_TOKEN') or extra.get('ANTHROPIC_API_KEY'):
+			return True
+		for fn in ('.credentials.json', '.credentials'):
+			j = read_json(os.path.join(d, fn), None)
+			if isinstance(j, dict) and ((j.get('claudeAiOauth') or {}).get('accessToken')):
+				return True
+		return False
+	if agent == 'codex':
+		if extra.get('CODEX_API_KEY') or extra.get('OPENAI_API_KEY') or extra.get('CODEX_ACCESS_TOKEN'):
+			return True
+		j = read_json(os.path.join(d, 'auth.json'), None)
+		if isinstance(j, dict):
+			if (j.get('tokens') or {}).get('access_token'):
+				return True
+			if j.get('OPENAI_API_KEY'):
+				return True
+		return False
+	if agent == 'copilot':
+		if extra.get('COPILOT_GITHUB_TOKEN') or extra.get('GH_TOKEN') or extra.get('GITHUB_TOKEN'):
+			return True
+		cfg = read_jsonc(os.path.join(d, 'config.json'), None)
+		if isinstance(cfg, dict) and (cfg.get('authTokens') or cfg.get('loggedInUsers')):
+			return True
+		gh_hosts = (
+			os.path.join(xdg_config_home(), 'gh', 'hosts.yml')
+			if acct['is_default']
+			else os.path.join(d, 'gh', 'hosts.yml')
+		)
+		return os.path.isfile(gh_hosts)
+	if agent == 'cursor':
+		if extra.get('XAI_API_KEY') or extra.get('CURSOR_API_KEY') or extra.get('CURSOR_AUTH_TOKEN'):
+			return True
+		for fn in ('auth.json', 'auth-xai-subscription-token.json'):
+			p = os.path.join(d, fn)
+			if os.path.isfile(p) and os.path.getsize(p) > 2:
+				return True
+		return False
+	if agent == 'agy':
+		if extra.get('AGY_LLM_GATEWAY_API_KEY'):
+			return True
+		app_dir = os.path.join(d, 'antigravity-cli')
+		for p in (
+			os.path.join(app_dir, 'antigravity-oauth-token'),
+			os.path.join(app_dir, 'antigravity-oauth-token-unified'),
+			os.path.join(app_dir, 'oauth_creds.json'),
+			os.path.join(app_dir, 'gemini-credentials.json'),
+			os.path.join(app_dir, 'credentials.toml'),
+			os.path.join(d, 'oauth_creds.json'),
+			os.path.join(d, 'gemini-credentials.json'),
+		):
+			if os.path.isfile(p) and os.path.getsize(p) > 2:
+				return True
+		# Default account may hold credentials in the desktop OS keyring rather than a file.
+		return acct['is_default'] and shutil.which('agy') is not None
+	if agent == 'vibe':
+		if extra.get('MISTRAL_API_KEY'):
+			return True
+		for fn in ('oidc_tokens.json', 'oidc_tokens.sealed.json', 'whoami_cache.json', '.env'):
+			p = os.path.join(d, fn)
+			if os.path.isfile(p) and os.path.getsize(p) > 2:
+				return True
+		return acct['is_default'] and shutil.which('vibe') is not None
+	return False
+
+
+def parse_iso_epoch(text: Any) -> float | None:
+	if isinstance(text, (int, float)):
+		return float(text) if text > 0 else None
+	if not isinstance(text, str) or not text.strip():
+		return None
+	s = text.strip()
+	if s.endswith('Z'):
+		s = s[:-1] + '+00:00'
+	try:
+		return datetime.fromisoformat(s).timestamp()
+	except ValueError:
+		pass
+	try:
+		return datetime.strptime(s, '%Y-%m-%d').replace(tzinfo=UTC).timestamp()
+	except ValueError:
+		return None
+
+
+def safe_url(default_url: str, env_var: str) -> str:
+	url = os.environ.get(env_var) or default_url
+	if url != default_url and urllib.parse.urlsplit(url).hostname not in LOCAL_HOSTS:
+		raise ValueError(f'{env_var} must point at localhost')
+	return url
+
+
+def http_get_json(url: str, headers: dict[str, str], timeout: float = 8.0) -> tuple[int, dict[str, str], Any]:
+	req = urllib.request.Request(url, headers=headers)
+	try:
+		with urllib.request.urlopen(req, timeout=timeout) as r:
+			raw = r.read()
+			return r.status, dict(r.headers.items()), json.loads(raw)
+	except urllib.error.HTTPError as e:
+		hdrs = dict(e.headers.items()) if e.headers else {}
+		body = None
+		with contextlib.suppress(OSError, ValueError):
+			body = json.loads(e.read())
+		return e.code, hdrs, body
+	except (OSError, ValueError) as e:
+		return 0, {}, str(e)
+
+
+def retry_after_secs(headers: dict[str, str], fallback: int = 300) -> int:
+	for k, v in headers.items():
+		if k.lower() == 'retry-after':
+			with contextlib.suppress(ValueError):
+				return max(1, int(float(v)))
+	return fallback
+
+
+def parse_claude_usage(u: dict[str, Any], model: str | None = None) -> dict[str, Any]:
+	windows: list[dict[str, Any]] = []
+	for lim in u.get('limits') or []:
+		if not isinstance(lim, dict) or lim.get('percent') is None:
+			continue
+		grp = str(lim.get('group') or '')
+		short = CLAUDE_SHORT.get(grp, grp or '?')
+		scope_model = ((lim.get('scope') or {}).get('model') or {}).get('display_name')
+		label = f'{scope_model.lower()} {short}' if scope_model else short
+		general = scope_model is None and grp in CLAUDE_GENERAL_GROUPS
+		windows.append(
+			{
+				'name': label,
+				'used_pct': float(lim['percent']),
+				'resets_at': parse_iso_epoch(lim.get('resets_at')),
+				'blocking': general,
+				'model': scope_model.lower() if isinstance(scope_model, str) else None,
+			}
+		)
+	if not windows:
+		for key, v in u.items():
+			if isinstance(v, dict) and v.get('utilization') is not None:
+				base = next((k for k in CLAUDE_SHORT if key.startswith(k)), None)
+				suffix = key[len(base) :].lstrip('_') if base else ''
+				name = f'{CLAUDE_SHORT[base]} {suffix.replace("_", " ")}'.strip() if base else key.replace('_', ' ')
+				windows.append(
+					{
+						'name': name,
+						'used_pct': float(v['utilization']),
+						'resets_at': parse_iso_epoch(v.get('resets_at')),
+						'blocking': key in CLAUDE_GENERAL_GROUPS,
+						'model': suffix.lower() or None,
+					}
+				)
+
+	has_credits = False
+	credits_note = 'no credits'
+	spend = u.get('spend')
+	extra = u.get('extra_usage')
+	if isinstance(spend, dict):
+		enabled = spend.get('enabled') is True and not spend.get('disabled_reason')
+		if enabled:
+			bal = (spend.get('balance') or {}).get('amount_minor')
+			lim_m = (spend.get('limit') or {}).get('amount_minor')
+			used_m = (spend.get('used') or {}).get('amount_minor')
+			pct = spend.get('percent')
+			if isinstance(bal, (int, float)):
+				has_credits = bal > 0
+			elif isinstance(lim_m, (int, float)):
+				has_credits = float(used_m or 0) < float(lim_m)
+			elif isinstance(pct, (int, float)):
+				has_credits = pct < 100.0
+			else:
+				has_credits = True
+			credits_note = 'usage credits available' if has_credits else 'usage credits spent'
+		elif spend.get('disabled_reason'):
+			credits_note = f'credits off: {str(spend["disabled_reason"]).replace("_", " ")}'
+	elif isinstance(extra, dict) and extra.get('is_enabled') is True:
+		ml = extra.get('monthly_limit')
+		uc = extra.get('used_credits')
+		util = extra.get('utilization')
+		if isinstance(ml, (int, float)):
+			has_credits = float(uc or 0) < float(ml)
+		elif isinstance(util, (int, float)):
+			has_credits = util < 100.0
+		else:
+			has_credits = True
+		credits_note = 'extra usage available' if has_credits else 'extra usage spent'
+
+	return finalize_probe(windows, has_credits, credits_note, model=model)
+
+
+def parse_codex_usage(u: dict[str, Any], model: str | None = None) -> dict[str, Any]:
+	windows: list[dict[str, Any]] = []
+	rl = u.get('rate_limit') if isinstance(u.get('rate_limit'), dict) else {}
+	for key, default_label in (('primary_window', 'primary'), ('secondary_window', 'secondary')):
+		w = rl.get(key)
+		if isinstance(w, dict) and w.get('used_percent') is not None:
+			secs = w.get('limit_window_seconds')
+			w_label = '5h' if secs == 18000 else ('7d' if secs == 604800 else default_label)
+			windows.append(
+				{
+					'name': w_label,
+					'used_pct': float(w['used_percent']),
+					'resets_at': parse_iso_epoch(w.get('reset_at')),
+					'blocking': True,
+					'model': None,
+				}
+			)
+
+	credits = u.get('credits') if isinstance(u.get('credits'), dict) else {}
+	has_credits = False
+	credits_note = 'no credits'
+	if credits.get('unlimited') is True:
+		has_credits = True
+		credits_note = 'unlimited credits'
+	elif credits.get('has_credits') is True:
+		bal = credits.get('balance')
+		try:
+			bal_f = float(bal) if bal is not None else 1.0
+		except (TypeError, ValueError):
+			bal_f = 1.0
+		has_credits = bal_f > 0
+		credits_note = f'credits balance {bal}' if has_credits else 'credits empty'
+
+	explicit_blocked = rl.get('allowed') is False or rl.get('limit_reached') is True
+	return finalize_probe(windows, has_credits, credits_note, explicit_blocked=explicit_blocked, model=model)
+
+
+def parse_copilot_usage(u: dict[str, Any], model: str | None = None) -> dict[str, Any]:
+	windows: list[dict[str, Any]] = []
+	resets_at = parse_iso_epoch(u.get('quota_reset_date'))
+	snaps = u.get('quota_snapshots') if isinstance(u.get('quota_snapshots'), dict) else {}
+	prem = snaps.get('premium_interactions') if isinstance(snaps.get('premium_interactions'), dict) else {}
+	has_credits = False
+	credits_note = 'no overage'
+	explicit_blocked = False
+	if prem:
+		if prem.get('unlimited') is True:
+			windows.append(
+				{'name': 'premium', 'used_pct': 0.0, 'resets_at': resets_at, 'blocking': True, 'model': None}
+			)
+		else:
+			pct_rem = prem.get('percent_remaining')
+			used_pct = None
+			if isinstance(pct_rem, (int, float)):
+				used_pct = max(0.0, min(100.0, 100.0 - float(pct_rem)))
+			elif isinstance(prem.get('credits_used'), (int, float)) and isinstance(
+				prem.get('entitlement'), (int, float)
+			):
+				ent = float(prem['entitlement'])
+				if ent > 0:
+					used_pct = min(100.0, float(prem['credits_used']) / ent * 100.0)
+			if used_pct is not None:
+				windows.append(
+					{
+						'name': 'premium',
+						'used_pct': round(used_pct, 1),
+						'resets_at': resets_at,
+						'blocking': True,
+						'model': None,
+					}
+				)
+			if isinstance(prem.get('remaining'), (int, float)) and prem['remaining'] <= 0:
+				explicit_blocked = True
+			if prem.get('overage_permitted') is True:
+				has_credits = True
+				credits_note = 'overage enabled'
+	return finalize_probe(windows, has_credits, credits_note, explicit_blocked=explicit_blocked, model=model)
+
+
+def parse_agy_usage(
+	u: dict[str, Any], credits_data: dict[str, Any] | None = None, model: str | None = None
+) -> dict[str, Any]:
+	data = u.get('command', {}).get('data', u) if isinstance(u.get('command'), dict) else u
+	windows: list[dict[str, Any]] = []
+	group_blocked: list[bool] = []
+	for grp in data.get('groups') or []:
+		if not isinstance(grp, dict):
+			continue
+		gname = str(grp.get('name') or 'models').replace(' models', '').replace(' Models', '').replace(' and ', '+')
+		grp_has_quota = False
+		grp_seen = False
+		for b in grp.get('buckets') or []:
+			if not isinstance(b, dict):
+				continue
+			span = str(b.get('window') or '?')
+			resets_at = parse_iso_epoch(b.get('reset_time'))
+			if b.get('disabled') is True:
+				windows.append(
+					{
+						'name': f'{gname} {span}',
+						'used_pct': 100.0,
+						'resets_at': resets_at,
+						'blocking': False,
+						'model': gname.lower(),
+					}
+				)
+				grp_seen = True
+				continue
+			rem = b.get('remaining_fraction')
+			if isinstance(rem, (int, float)):
+				grp_seen = True
+				used_pct = round(max(0.0, min(100.0, (1.0 - float(rem)) * 100.0)), 1)
+				if rem > 0:
+					grp_has_quota = True
+				windows.append(
+					{
+						'name': f'{gname} {span}',
+						'used_pct': used_pct,
+						'resets_at': resets_at,
+						'blocking': False,
+						'model': gname.lower(),
+					}
+				)
+		if grp_seen and (not model or model.lower() in gname.lower()):
+			group_blocked.append(not grp_has_quota)
+
+	has_credits = False
+	credits_note = 'no credits'
+	rem_credits = None
+	if isinstance(credits_data, dict):
+		cd = (
+			credits_data.get('command', {}).get('data', credits_data)
+			if isinstance(credits_data.get('command'), dict)
+			else credits_data
+		)
+		rem_credits = cd.get('remaining_credits')
+	if rem_credits is None and isinstance(data, dict):
+		rem_credits = data.get('remaining_credits')
+	if isinstance(rem_credits, (int, float)):
+		has_credits = rem_credits > 0
+		credits_note = f'{rem_credits:.0f} AI credits' if has_credits else '0 AI credits'
+
+	explicit_blocked = bool(group_blocked) and all(group_blocked)
+	return finalize_probe(windows, has_credits, credits_note, explicit_blocked=explicit_blocked, model=model)
+
+
+def parse_vibe_usage(account_data: dict[str, Any], model: str | None = None) -> dict[str, Any]:
+	budget = account_data.get('budget') if isinstance(account_data.get('budget'), dict) else {}
+	windows: list[dict[str, Any]] = []
+	has_credits = False
+	credits_note = 'payg off'
+	pct = budget.get('usagePercentage')
+	if isinstance(pct, (int, float)):
+		windows.append(
+			{
+				'name': 'monthly',
+				'used_pct': float(pct),
+				'resets_at': parse_iso_epoch(budget.get('resetAt')),
+				'blocking': True,
+				'model': None,
+			}
+		)
+	if budget.get('paygEnabled') is True:
+		has_credits = True
+		credits_note = 'payg enabled'
+	return finalize_probe(windows, has_credits, credits_note, model=model)
+
+
+def parse_cursor_usage(u: dict[str, Any], model: str | None = None) -> dict[str, Any]:
+	windows: list[dict[str, Any]] = []
+	has_credits = False
+	credits_note = 'no credits'
+	if isinstance(u.get('limits'), list):
+		for lim in u['limits']:
+			if not isinstance(lim, dict):
+				continue
+			pct = lim.get('percent', lim.get('used_percent', lim.get('utilization')))
+			if isinstance(pct, (int, float)):
+				windows.append(
+					{
+						'name': str(lim.get('name') or lim.get('group') or 'plan'),
+						'used_pct': float(pct),
+						'resets_at': parse_iso_epoch(lim.get('resets_at') or lim.get('reset_at')),
+						'blocking': True,
+						'model': None,
+					}
+				)
+	for key in ('plan', 'usage', 'quota', 'monthly'):
+		sub = u.get(key)
+		if isinstance(sub, dict):
+			pct = sub.get('percent', sub.get('used_percent', sub.get('utilization')))
+			if isinstance(pct, (int, float)):
+				windows.append(
+					{
+						'name': key,
+						'used_pct': float(pct),
+						'resets_at': parse_iso_epoch(sub.get('resets_at') or sub.get('reset_at')),
+						'blocking': True,
+						'model': None,
+					}
+				)
+	if not windows:
+		pct = u.get('percent', u.get('used_percent', u.get('utilization')))
+		if isinstance(pct, (int, float)):
+			windows.append(
+				{
+					'name': 'plan',
+					'used_pct': float(pct),
+					'resets_at': parse_iso_epoch(u.get('resets_at') or u.get('reset_at')),
+					'blocking': True,
+					'model': None,
+				}
+			)
+	for ckey in ('credits', 'overage', 'on_demand', 'spend'):
+		c = u.get(ckey)
+		if isinstance(c, dict) and (
+			c.get('enabled') is True or c.get('has_credits') is True or c.get('unlimited') is True
+		):
+			bal = c.get('balance', c.get('remaining'))
+			lim = c.get('limit')
+			used = c.get('used', 0)
+			if isinstance(bal, (int, float)):
+				has_credits = bal > 0
+			elif isinstance(lim, (int, float)):
+				has_credits = float(used or 0) < float(lim)
+			else:
+				has_credits = True
+			if has_credits:
+				credits_note = f'{ckey} available'
+				break
+	return finalize_probe(windows, has_credits, credits_note, model=model)
+
+
+def finalize_probe(
+	windows: list[dict[str, Any]],
+	has_credits: bool,
+	credits_note: str,
+	*,
+	explicit_blocked: bool = False,
+	model: str | None = None,
+) -> dict[str, Any]:
+	blocking_hits = []
+	m_low = model.lower() if model else None
+	for w in windows:
+		is_block = bool(w.get('blocking'))
+		if not is_block and m_low and w.get('model') and (m_low in w['model'] or w['model'] in m_low):
+			is_block = True
+		if is_block and float(w['used_pct']) >= 100.0:
+			blocking_hits.append(w)
+	blocked = explicit_blocked or bool(blocking_hits)
+	exhausted = blocked and not has_credits
+	resets = [w['resets_at'] for w in (blocking_hits or windows) if isinstance(w.get('resets_at'), (int, float))]
+	min_reset = min(resets) if resets else None
+	max_used = max((float(w['used_pct']) for w in windows), default=None)
+	return {
+		'logged_in': True,
+		'windows': windows,
+		'has_credits': has_credits,
+		'credits_note': credits_note,
+		'blocked': blocked,
+		'exhausted': exhausted,
+		'max_used_pct': max_used,
+		'min_reset_at': min_reset,
+		'error': None,
+	}
+
+
+def copilot_token(acct: dict[str, Any]) -> str | None:
+	extra = acct.get('extra_env') or {}
+	for k in ('COPILOT_GITHUB_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN'):
+		if extra.get(k):
+			return extra[k]
+	if acct['is_default']:
+		for k in ('COPILOT_GITHUB_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN'):
+			if os.environ.get(k):
+				return os.environ[k]
+	cfg = read_jsonc(os.path.join(acct['dir'], 'config.json'), None)
+	if isinstance(cfg, dict):
+		tokens = cfg.get('authTokens')
+		if isinstance(tokens, dict) and tokens:
+			last = cfg.get('lastLoggedInUser')
+			if isinstance(last, dict):
+				login = last.get('login')
+				host = last.get('host', 'github.com')
+				for k, v in tokens.items():
+					if isinstance(v, str) and v and login and login in k and host in k:
+						return v
+			for v in tokens.values():
+				if isinstance(v, str) and v:
+					return v
+	if shutil.which('gh'):
+		set_v, unset_v = env_for_account('copilot', acct)
+		env = apply_env(os.environ, set_v, unset_v)
+		r = subprocess.run(['gh', 'auth', 'token'], capture_output=True, text=True, env=env, timeout=5, check=False)
+		tok = r.stdout.strip()
+		if r.returncode == 0 and tok:
+			return tok
+	return None
+
+
+def probe_vibe_server(env: dict[str, str]) -> dict[str, Any] | None:
+	if not shutil.which('vibe-app-server'):
+		return None
+	p = subprocess.Popen(
+		['vibe-app-server'],
+		stdin=subprocess.PIPE,
+		stdout=subprocess.PIPE,
+		stderr=subprocess.DEVNULL,
+		cwd=tempfile.gettempdir(),
+		env=env,
+		text=True,
+	)
+	try:
+		assert p.stdin is not None and p.stdout is not None
+
+		def send(obj: dict[str, Any]) -> None:
+			p.stdin.write(json.dumps(obj) + '\n')
+			p.stdin.flush()
+
+		def wait_id(req_id: str, deadline: float) -> dict[str, Any] | None:
+			import select
+
+			while time.time() < deadline:
+				rem = max(0.05, deadline - time.time())
+				ready, _, _ = select.select([p.stdout], [], [], rem)
+				if not ready:
+					return None
+				line = p.stdout.readline()
+				if not line:
+					return None
+				with contextlib.suppress(ValueError):
+					msg = json.loads(line)
+					if isinstance(msg, dict) and str(msg.get('id')) == req_id:
+						res = msg.get('result')
+						return res if isinstance(res, dict) else None
+			return None
+
+		deadline = time.time() + 12.0
+		send(
+			{
+				'jsonrpc': '2.0',
+				'id': '1',
+				'method': 'initialize',
+				'params': {'clientInfo': {'name': 'agent-accounts', 'version': '1'}},
+			}
+		)
+		if wait_id('1', deadline) is None:
+			return None
+		send({'jsonrpc': '2.0', 'method': 'initialized', 'params': {}})
+		send(
+			{
+				'jsonrpc': '2.0',
+				'id': '2',
+				'method': 'session/start',
+				'params': {'agentConfig': {'cwd': tempfile.gettempdir()}, 'kind': 'ephemeral'},
+			}
+		)
+		started = wait_id('2', deadline)
+		sid = (((started or {}).get('state') or {}).get('session') or {}).get('id')
+		if not isinstance(sid, str) or not sid:
+			return None
+		send({'jsonrpc': '2.0', 'id': '3', 'method': 'account/read', 'params': {'sessionId': sid}})
+		read_res = wait_id('3', deadline)
+		acct = (read_res or {}).get('account')
+		return acct if isinstance(acct, dict) else None
+	finally:
+		with contextlib.suppress(OSError):
+			p.kill()
+		with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+			p.wait(timeout=2)
+
+
+def probe_live(agent: str, acct: dict[str, Any], *, model: str | None = None) -> dict[str, Any]:
+	now = time.time()
+	set_v, unset_v = env_for_account(agent, acct)
+	env = apply_env(os.environ, set_v, unset_v)
+
+	# Local test hook: AGENT_ACCOUNTS_PROBE_CMD_<AGENT> outputs raw usage JSON for that account.
+	hook = os.environ.get(f'AGENT_ACCOUNTS_PROBE_CMD_{agent.upper()}')
+	if hook:
+		r = subprocess.run(shlex.split(hook), capture_output=True, text=True, env=env, timeout=10, check=False)
+		if r.returncode != 0:
+			return {
+				'logged_in': False,
+				'exhausted': False,
+				'error': r.stderr.strip() or f'exit {r.returncode}',
+				'checked_at': now,
+			}
+		data = json.loads(r.stdout)
+		if agent == 'claude':
+			res = parse_claude_usage(data, model=model)
+		elif agent == 'codex':
+			res = parse_codex_usage(data, model=model)
+		elif agent == 'copilot':
+			res = parse_copilot_usage(data, model=model)
+		elif agent == 'agy':
+			res = parse_agy_usage(data, model=model)
+		elif agent == 'vibe':
+			res = parse_vibe_usage(data, model=model)
+		else:
+			res = parse_cursor_usage(data, model=model)
+		res['checked_at'] = now
+		return res
+
+	if agent == 'claude':
+		provider = acct.get('provider') or 'anthropic'
+		if provider == 'deepseek':
+			key = claude_provider_key(acct)
+			if not key:
+				return {'logged_in': False, 'exhausted': False, 'error': 'no DeepSeek API key', 'checked_at': now}
+			try:
+				url = safe_url('https://api.deepseek.com/user/balance', 'DEEPSEEK_BALANCE_URL')
+			except ValueError as e:
+				return {'logged_in': True, 'exhausted': False, 'error': str(e), 'checked_at': now}
+			code, rhdrs, body = http_get_json(url, {'Authorization': f'Bearer {key}', 'Accept': 'application/json'})
+			if code == 200 and isinstance(body, dict):
+				avail = body.get('is_available') is True
+				infos = body.get('balance_infos') if isinstance(body.get('balance_infos'), list) else []
+				total = 0.0
+				parts = []
+				for b in infos:
+					if isinstance(b, dict):
+						tb = b.get('total_balance')
+						cur = b.get('currency') or ''
+						try:
+							val = float(tb)
+							total += val
+							parts.append(f'{tb} {cur}'.strip())
+						except (TypeError, ValueError):
+							pass
+				has_bal = avail and (total > 0 or not infos)
+				note = ', '.join(parts) if parts else ('balance available' if has_bal else 'balance empty')
+				return {
+					'logged_in': True,
+					'windows': [],
+					'has_credits': has_bal,
+					'credits_note': note,
+					'blocked': not has_bal,
+					'exhausted': not has_bal,
+					'max_used_pct': 0.0 if has_bal else 100.0,
+					'min_reset_at': None,
+					'error': None,
+					'checked_at': now,
+					'retry_after': 0,
+				}
+			if code == 401:
+				return {'logged_in': False, 'exhausted': False, 'error': 'invalid DeepSeek key', 'checked_at': now}
+			if code == 429:
+				wait = retry_after_secs(rhdrs)
+				return {
+					'logged_in': True,
+					'rate_limited': True,
+					'retry_after': now + wait,
+					'error': f'rate limited ({wait}s)',
+					'checked_at': now,
+				}
+			return {'logged_in': True, 'error': f'HTTP {code}' if code else str(body), 'checked_at': now}
+		if provider == 'custom' or acct.get('base_url'):
+			if not claude_provider_key(acct):
+				return {'logged_in': False, 'exhausted': False, 'error': 'no API key', 'checked_at': now}
+			return {
+				'logged_in': True,
+				'windows': [],
+				'has_credits': True,
+				'credits_note': 'custom API',
+				'blocked': False,
+				'exhausted': False,
+				'max_used_pct': None,
+				'min_reset_at': None,
+				'error': None,
+				'checked_at': now,
+			}
+		token = (acct.get('extra_env') or {}).get('CLAUDE_CODE_OAUTH_TOKEN')
+		if not token:
+			for fn in ('.credentials.json', '.credentials'):
+				j = read_json(os.path.join(acct['dir'], fn), None)
+				if isinstance(j, dict):
+					t = (j.get('claudeAiOauth') or {}).get('accessToken')
+					if isinstance(t, str) and t:
+						token = t
+						break
+		if not token:
+			return {'logged_in': False, 'exhausted': False, 'error': 'not signed in', 'checked_at': now}
+		try:
+			url = safe_url('https://api.anthropic.com/api/oauth/usage', 'CLAUDE_USAGE_URL')
+		except ValueError as e:
+			return {'logged_in': True, 'exhausted': False, 'error': str(e), 'checked_at': now}
+		code, hdrs, body = http_get_json(
+			url, {'Authorization': f'Bearer {token}', 'anthropic-beta': 'oauth-2025-04-20'}
+		)
+		if code == 200 and isinstance(body, dict):
+			res = parse_claude_usage(body, model=model)
+			res['checked_at'] = now
+			res['retry_after'] = 0
+			return res
+		if code == 401:
+			return {'logged_in': False, 'exhausted': False, 'error': 'login expired', 'checked_at': now}
+		if code == 429:
+			wait = retry_after_secs(hdrs)
+			return {
+				'logged_in': True,
+				'rate_limited': True,
+				'retry_after': now + wait,
+				'error': f'rate limited ({wait}s)',
+				'checked_at': now,
+			}
+		return {'logged_in': True, 'error': f'HTTP {code}' if code else str(body), 'checked_at': now}
+
+	if agent == 'codex':
+		auth = read_json(os.path.join(acct['dir'], 'auth.json'), None)
+		if not isinstance(auth, dict):
+			return {'logged_in': False, 'exhausted': False, 'error': 'not signed in', 'checked_at': now}
+		tokens = auth.get('tokens') if isinstance(auth.get('tokens'), dict) else {}
+		tok = tokens.get('access_token')
+		if not tok:
+			if auth.get('OPENAI_API_KEY'):
+				return {
+					'logged_in': True,
+					'windows': [],
+					'has_credits': True,
+					'credits_note': 'API key',
+					'blocked': False,
+					'exhausted': False,
+					'checked_at': now,
+					'error': None,
+				}
+			return {'logged_in': False, 'exhausted': False, 'error': 'not signed in', 'checked_at': now}
+		try:
+			url = safe_url('https://chatgpt.com/backend-api/wham/usage', 'CODEX_USAGE_URL')
+		except ValueError as e:
+			return {'logged_in': True, 'exhausted': False, 'error': str(e), 'checked_at': now}
+		hdrs = {'Authorization': f'Bearer {tok}'}
+		if tokens.get('account_id'):
+			hdrs['ChatGPT-Account-Id'] = str(tokens['account_id'])
+		code, rhdrs, body = http_get_json(url, hdrs)
+		if code == 200 and isinstance(body, dict):
+			res = parse_codex_usage(body, model=model)
+			res['checked_at'] = now
+			res['retry_after'] = 0
+			return res
+		if code == 401:
+			return {'logged_in': False, 'exhausted': False, 'error': 'login expired', 'checked_at': now}
+		if code == 429:
+			wait = retry_after_secs(rhdrs)
+			return {
+				'logged_in': True,
+				'rate_limited': True,
+				'retry_after': now + wait,
+				'error': f'rate limited ({wait}s)',
+				'checked_at': now,
+			}
+		return {'logged_in': True, 'error': f'HTTP {code}' if code else str(body), 'checked_at': now}
+
+	if agent == 'copilot':
+		tok = copilot_token(acct)
+		if not tok:
+			return {
+				'logged_in': has_local_login('copilot', acct),
+				'error': 'no token available for quota check',
+				'checked_at': now,
+			}
+		try:
+			url = safe_url('https://api.github.com/copilot_internal/user', 'COPILOT_USAGE_URL')
+		except ValueError as e:
+			return {'logged_in': True, 'error': str(e), 'checked_at': now}
+		code, rhdrs, body = http_get_json(
+			url, {'Authorization': f'token {tok}', 'Accept': 'application/vnd.github+json'}
+		)
+		if code == 200 and isinstance(body, dict):
+			res = parse_copilot_usage(body, model=model)
+			res['checked_at'] = now
+			res['retry_after'] = 0
+			return res
+		if code == 401:
+			return {'logged_in': False, 'exhausted': False, 'error': 'login expired', 'checked_at': now}
+		if code == 429:
+			wait = retry_after_secs(rhdrs)
+			return {
+				'logged_in': True,
+				'rate_limited': True,
+				'retry_after': now + wait,
+				'error': f'rate limited ({wait}s)',
+				'checked_at': now,
+			}
+		return {'logged_in': True, 'error': f'HTTP {code}' if code else str(body), 'checked_at': now}
+
+	if agent == 'agy':
+		if not shutil.which('agy'):
+			return {'logged_in': False, 'error': 'agy not installed', 'checked_at': now}
+		usage_data = None
+		for cmd in (['agy', 'usage', '--json'], ['agy', '-p', '/usage', '--output-format', 'json']):
+			try:
+				r = subprocess.run(
+					cmd, capture_output=True, text=True, env=env, cwd=tempfile.gettempdir(), timeout=12, check=False
+				)
+			except subprocess.TimeoutExpired:
+				continue
+			if r.returncode == 0 and r.stdout.strip():
+				with contextlib.suppress(ValueError):
+					parsed = json.loads(r.stdout)
+					if isinstance(parsed, dict):
+						usage_data = parsed
+						break
+			elif 'not signed in' in (r.stderr + r.stdout).lower():
+				return {'logged_in': False, 'exhausted': False, 'error': 'not signed in', 'checked_at': now}
+		if usage_data is None:
+			return {'logged_in': has_local_login('agy', acct), 'error': 'agy usage unavailable', 'checked_at': now}
+		credits_data = None
+		with contextlib.suppress(OSError, subprocess.TimeoutExpired, ValueError):
+			cr = subprocess.run(
+				['agy', '-p', '/credits', '--output-format', 'json'],
+				capture_output=True,
+				text=True,
+				env=env,
+				cwd=tempfile.gettempdir(),
+				timeout=10,
+				check=False,
+			)
+			if cr.returncode == 0 and cr.stdout.strip():
+				parsed_c = json.loads(cr.stdout)
+				if isinstance(parsed_c, dict):
+					credits_data = parsed_c
+		res = parse_agy_usage(usage_data, credits_data, model=model)
+		res['checked_at'] = now
+		return res
+
+	if agent == 'vibe':
+		if not has_local_login('vibe', acct):
+			return {'logged_in': False, 'exhausted': False, 'error': 'not signed in', 'checked_at': now}
+		data = probe_vibe_server(env)
+		if data is None:
+			return {'logged_in': True, 'error': 'vibe-app-server unavailable', 'checked_at': now}
+		res = parse_vibe_usage(data, model=model)
+		res['checked_at'] = now
+		return res
+
+	if agent == 'cursor':
+		if not has_local_login('cursor', acct):
+			return {'logged_in': False, 'exhausted': False, 'error': 'not signed in', 'checked_at': now}
+		bin_name = shutil.which('grok') or shutil.which('cursor-agent') or shutil.which('agent')
+		if not bin_name:
+			return {'logged_in': True, 'error': 'cursor/grok CLI not installed', 'checked_at': now}
+		try:
+			r = subprocess.run(
+				[bin_name, 'usage', '--json'], capture_output=True, text=True, env=env, timeout=10, check=False
+			)
+		except subprocess.TimeoutExpired:
+			return {'logged_in': True, 'error': 'grok usage timed out', 'checked_at': now}
+		if r.returncode == 0 and r.stdout.strip():
+			with contextlib.suppress(ValueError):
+				parsed = json.loads(r.stdout)
+				if isinstance(parsed, dict):
+					res = parse_cursor_usage(parsed, model=model)
+					res['checked_at'] = now
+					return res
+		return {
+			'logged_in': True,
+			'error': r.stderr.strip().splitlines()[-1] if r.stderr.strip() else 'usage unavailable',
+			'checked_at': now,
+		}
+
+	return {'logged_in': False, 'error': 'unsupported agent', 'checked_at': now}
+
+
+def probe_account(
+	agent: str, acct: dict[str, Any], *, refresh: bool = False, model: str | None = None
+) -> dict[str, Any]:
+	now = time.time()
+	cached = get_state_entry(agent, acct['name'])
+	manual_until = float(cached.get('manual_exhausted_until') or 0)
+	if not refresh and manual_until > now:
+		out = dict(cached)
+		out['logged_in'] = True
+		out['exhausted'] = True
+		out['min_reset_at'] = manual_until
+		out['reason'] = cached.get('manual_reason') or 'marked exhausted'
+		return out
+
+	ttl = cache_ttl()
+	checked_at = float(cached.get('checked_at') or 0)
+	retry_after = float(cached.get('retry_after') or 0)
+	min_reset = cached.get('min_reset_at')
+	reset_passed = isinstance(min_reset, (int, float)) and min_reset > 0 and now >= min_reset
+
+	if not refresh:
+		if retry_after > now:
+			out = dict(cached)
+			if reset_passed:
+				out['exhausted'] = False
+			out.setdefault('logged_in', has_local_login(agent, acct))
+			out.setdefault('exhausted', False)
+			return out
+		if checked_at > 0 and (now - checked_at) < ttl and not (cached.get('exhausted') and reset_passed):
+			# Re-evaluate model-specific blocking from cached windows when present.
+			if cached.get('windows') is not None and cached.get('error') is None:
+				re_eval = finalize_probe(
+					cached['windows'],
+					bool(cached.get('has_credits')),
+					str(cached.get('credits_note') or ''),
+					explicit_blocked=bool(cached.get('blocked')),
+					model=model,
+				)
+				out = dict(cached)
+				out.update(re_eval)
+				return out
+			out = dict(cached)
+			out.setdefault('logged_in', has_local_login(agent, acct))
+			out.setdefault('exhausted', False)
+			return out
+
+	live = probe_live(agent, acct, model=model)
+	# Preserve prior exhaustion info only if a 429 prevented refresh and reset time has not passed.
+	if live.get('rate_limited'):
+		patch = {
+			'checked_at': live['checked_at'],
+			'retry_after': live['retry_after'],
+			'error': live['error'],
+			'logged_in': True,
+		}
+		if reset_passed:
+			patch['exhausted'] = False
+		merged = update_state_entry(agent, acct['name'], patch)
+		merged.setdefault('exhausted', False)
+		return merged
+
+	if live.get('error') and 'exhausted' not in live:
+		# Network/transient failure: never mark a healthy account exhausted.
+		patch = {
+			'checked_at': live['checked_at'],
+			'error': live['error'],
+			'logged_in': live.get('logged_in', has_local_login(agent, acct)),
+			'exhausted': False if reset_passed else bool(cached.get('exhausted', False)),
+		}
+		return update_state_entry(agent, acct['name'], patch)
+
+	if manual_until > 0 and manual_until <= now:
+		live['manual_exhausted_until'] = 0
+		live['manual_reason'] = None
+	return update_state_entry(agent, acct['name'], live)
+
+
+def session_files_for(agent: str, acct: dict[str, Any]) -> list[str]:
+	d = acct['dir']
+	if not os.path.isdir(d):
+		return []
+	if agent == 'claude':
+		return glob.glob(os.path.join(d, 'projects', '*', '*.jsonl'))
+	if agent == 'codex':
+		return glob.glob(os.path.join(d, 'sessions', '**', 'rollout-*.jsonl'), recursive=True)
+	if agent == 'copilot':
+		return glob.glob(os.path.join(d, 'session-state', '*', 'events.jsonl'))
+	if agent == 'cursor':
+		roots = [os.path.join(d, 'agent-host', 'projects')]
+		if acct['is_default']:
+			roots.append(os.path.join(home_dir(), '.cursor', 'projects'))
+		out: list[str] = []
+		for r in roots:
+			out.extend(glob.glob(os.path.join(r, '*', 'agent-transcripts', '*', '*.jsonl')))
+		return out
+	if agent == 'agy':
+		return glob.glob(
+			os.path.join(d, 'antigravity-cli', 'brain', '*', '.system_generated', 'logs', 'transcript.jsonl')
+		)
+	if agent == 'vibe':
+		return glob.glob(os.path.join(d, 'logs', 'session', 'unified', '*', 'CURRENT'))
+	return []
+
+
+def find_session_account(agent: str, session_id: str) -> dict[str, Any] | None:
+	prefix = session_id.strip()
+	if not prefix:
+		return None
+	best: tuple[float, dict[str, Any]] | None = None
+	for acct in list_accounts(agent):
+		for path in session_files_for(agent, acct):
+			base = os.path.basename(path)
+			parent = os.path.basename(os.path.dirname(path))
+			grand = os.path.basename(os.path.dirname(os.path.dirname(path)))
+			matched = False
+			if agent == 'claude':
+				matched = base.startswith(prefix)
+			elif agent == 'codex':
+				matched = prefix in base
+			elif agent in ('copilot', 'vibe'):
+				matched = parent.startswith(prefix)
+			elif agent == 'cursor':
+				matched = parent.startswith(prefix) or base.startswith(prefix)
+			elif agent == 'agy':
+				matched = os.path.basename(os.path.dirname(os.path.dirname(os.path.dirname(path)))).startswith(
+					prefix
+				) or grand.startswith(prefix)
+			if matched:
+				mt = os.path.getmtime(path) if os.path.exists(path) else 0.0
+				if best is None or mt > best[0]:
+					best = (mt, acct)
+	return best[1] if best else None
+
+
+def find_latest_account_for_cwd(agent: str, cwd: str) -> dict[str, Any] | None:
+	target = os.path.abspath(cwd)
+	slug = re.sub(r'[^A-Za-z0-9]', '-', target)
+	best: tuple[float, dict[str, Any]] | None = None
+	for acct in list_accounts(agent):
+		if not acct['enabled'] or not acct['exists']:
+			continue
+		if agent == 'claude':
+			pdir = os.path.join(acct['dir'], 'projects', slug)
+			if os.path.isdir(pdir):
+				for path in glob.glob(os.path.join(pdir, '*.jsonl')):
+					mt = os.path.getmtime(path)
+					if best is None or mt > best[0]:
+						best = (mt, acct)
+		else:
+			for path in session_files_for(agent, acct):
+				mt = os.path.getmtime(path) if os.path.exists(path) else 0.0
+				if best is None or mt > best[0]:
+					best = (mt, acct)
+	return best[1] if best else None
+
+
+def fmt_reset(ts: float | None) -> str:
+	if not ts:
+		return ''
+	left = max(0, int(ts - time.time()) // 60)
+	when = datetime.fromtimestamp(ts).strftime('%H:%M')
+	if left >= 24 * 60:
+		return f'resets {datetime.fromtimestamp(ts).strftime("%a %H:%M")}'
+	return f'resets {when} (in {left // 60}h {left % 60}m)'
+
+
+def fmt_quota_summary(st: dict[str, Any]) -> str:
+	if not st:
+		return 'unchecked'
+	if st.get('logged_in') is False:
+		return str(st.get('error') or 'not signed in')
+	parts = []
+	for w in st.get('windows') or []:
+		pct = round(float(w.get('used_pct', 0)), 1)
+		parts.append(f'{w["name"]} {pct:g}%')
+	if st.get('credits_note'):
+		parts.append(str(st['credits_note']))
+	if st.get('exhausted'):
+		rs = fmt_reset(st.get('min_reset_at'))
+		tag = f'EMPTY ({rs})' if rs else 'EMPTY'
+		parts.append(tag)
+	elif st.get('error') and not parts:
+		parts.append(str(st['error']))
+	return ', '.join(parts) or 'ready'
+
+
+def select_account(
+	agent: str,
+	*,
+	requested: str | None = None,
+	session_id: str | None = None,
+	continue_cwd: str | None = None,
+	model: str | None = None,
+	refresh: bool = False,
+	include_secrets: bool = False,
+) -> dict[str, Any]:
+	accts = list_accounts(agent)
+	by_name = {a['name']: a for a in accts}
+
+	if requested and requested != 'auto':
+		if requested not in by_name:
+			raise SystemExit(f'agent-accounts: unknown {agent} account {requested!r} (available: {", ".join(by_name)})')
+		acct = by_name[requested]
+		set_v, unset_v = env_for_account(agent, acct, include_secrets=include_secrets)
+		return {
+			'agent': agent,
+			'account': acct['name'],
+			'dir': acct['dir'],
+			'env': set_v,
+			'unset': unset_v,
+			'switched_from': None,
+			'reason': None,
+			'all_exhausted': False,
+			'session_owner': False,
+		}
+
+	# Fast path: only default exists -> zero probes, zero latency.
+	enabled = [a for a in accts if a['enabled']]
+	if len(enabled) <= 1:
+		acct = enabled[0] if enabled else by_name['default']
+		set_v, unset_v = env_for_account(agent, acct, include_secrets=include_secrets)
+		return {
+			'agent': agent,
+			'account': acct['name'],
+			'dir': acct['dir'],
+			'env': set_v,
+			'unset': unset_v,
+			'switched_from': None,
+			'reason': None,
+			'all_exhausted': False,
+			'session_owner': False,
+		}
+
+	if session_id:
+		owner = find_session_account(agent, session_id)
+		if owner is not None:
+			st = probe_account(agent, owner, refresh=refresh, model=model)
+			set_v, unset_v = env_for_account(agent, owner, include_secrets=include_secrets)
+			reason = fmt_quota_summary(st) if st.get('exhausted') else None
+			return {
+				'agent': agent,
+				'account': owner['name'],
+				'dir': owner['dir'],
+				'env': set_v,
+				'unset': unset_v,
+				'switched_from': None,
+				'reason': reason,
+				'all_exhausted': False,
+				'session_owner': True,
+				'exhausted': bool(st.get('exhausted')),
+			}
+
+	if continue_cwd:
+		latest = find_latest_account_for_cwd(agent, continue_cwd)
+		if latest is not None and has_local_login(agent, latest):
+			st = probe_account(agent, latest, refresh=refresh, model=model)
+			if st.get('logged_in') is not False and not st.get('exhausted'):
+				set_v, unset_v = env_for_account(agent, latest, include_secrets=include_secrets)
+				return {
+					'agent': agent,
+					'account': latest['name'],
+					'dir': latest['dir'],
+					'env': set_v,
+					'unset': unset_v,
+					'switched_from': None,
+					'reason': None,
+					'all_exhausted': False,
+					'session_owner': True,
+				}
+
+	exhausted_list: list[tuple[dict[str, Any], dict[str, Any]]] = []
+	first_logged: tuple[dict[str, Any], dict[str, Any]] | None = None
+
+	for acct in enabled:
+		if not has_local_login(agent, acct):
+			continue
+		st = probe_account(agent, acct, refresh=refresh, model=model)
+		if st.get('logged_in') is False:
+			continue
+		if first_logged is None:
+			first_logged = (acct, st)
+		if not st.get('exhausted'):
+			set_v, unset_v = env_for_account(agent, acct, include_secrets=include_secrets)
+			switched_from = None
+			reason = None
+			if exhausted_list:
+				prev_acct, prev_st = exhausted_list[0]
+				switched_from = prev_acct['name']
+				reason = fmt_quota_summary(prev_st)
+			return {
+				'agent': agent,
+				'account': acct['name'],
+				'dir': acct['dir'],
+				'env': set_v,
+				'unset': unset_v,
+				'switched_from': switched_from,
+				'reason': reason,
+				'all_exhausted': False,
+				'session_owner': False,
+			}
+		exhausted_list.append((acct, st))
+
+	if exhausted_list:
+		# All signed-in accounts are empty with no credits: pick the one resetting soonest.
+		best_acct, best_st = min(
+			exhausted_list,
+			key=lambda item: float(item[1].get('min_reset_at') or float('inf')),
+		)
+		set_v, unset_v = env_for_account(agent, best_acct, include_secrets=include_secrets)
+		return {
+			'agent': agent,
+			'account': best_acct['name'],
+			'dir': best_acct['dir'],
+			'env': set_v,
+			'unset': unset_v,
+			'switched_from': None,
+			'reason': fmt_quota_summary(best_st),
+			'all_exhausted': True,
+			'session_owner': False,
+		}
+
+	# No signed-in account found: fall back to first enabled (usually default).
+	acct = enabled[0]
+	set_v, unset_v = env_for_account(agent, acct, include_secrets=include_secrets)
+	return {
+		'agent': agent,
+		'account': acct['name'],
+		'dir': acct['dir'],
+		'env': set_v,
+		'unset': unset_v,
+		'switched_from': None,
+		'reason': None,
+		'all_exhausted': False,
+		'session_owner': False,
+	}
+
+
+def ensure_symlink(src: str, dst: str) -> None:
+	if not os.path.exists(src):
+		return
+	if os.path.islink(dst):
+		if os.path.realpath(dst) == os.path.realpath(src):
+			return
+		os.unlink(dst)
+	elif os.path.exists(dst):
+		return
+	os.makedirs(os.path.dirname(dst), exist_ok=True)
+	os.symlink(src, dst)
+
+
+def sync_dir_symlinks(src_dir: str, dst_dir: str) -> None:
+	if not os.path.isdir(src_dir):
+		return
+	os.makedirs(dst_dir, exist_ok=True)
+	for entry in os.listdir(src_dir):
+		if entry.startswith('.'):
+			continue
+		s = os.path.join(src_dir, entry)
+		d = os.path.join(dst_dir, entry)
+		if os.path.islink(d):
+			if os.path.realpath(d) != os.path.realpath(s):
+				os.unlink(d)
+				os.symlink(os.path.realpath(s) if os.path.islink(s) else s, d)
+		elif not os.path.exists(d):
+			os.symlink(os.path.realpath(s) if os.path.islink(s) else s, d)
+
+
+def ensure_toml_kv(path: str, table: str | None, key: str, value_toml: str) -> None:
+	cur = ''
+	if os.path.isfile(path):
+		with open(path, encoding='utf-8') as f:
+			cur = f.read()
+	lines = cur.splitlines()
+	key_re = re.compile(rf'^\s*{re.escape(key)}\s*=')
+	if table is None:
+		# Top-level key (before first [table] header).
+		first_table = next((i for i, ln in enumerate(lines) if re.match(r'^\s*\[', ln)), len(lines))
+		for i in range(first_table):
+			if key_re.match(lines[i]):
+				if lines[i].strip() == f'{key} = {value_toml}':
+					return
+				lines[i] = f'{key} = {value_toml}'
+				break
+		else:
+			lines.insert(0, f'{key} = {value_toml}')
+	else:
+		hdr_re = re.compile(rf'^\s*\[\s*{re.escape(table)}\s*\]\s*$')
+		start = next((i for i, ln in enumerate(lines) if hdr_re.match(ln)), None)
+		if start is None:
+			if lines and lines[-1].strip():
+				lines.append('')
+			lines.append(f'[{table}]')
+			lines.append(f'{key} = {value_toml}')
+		else:
+			end = next((i for i in range(start + 1, len(lines)) if re.match(r'^\s*\[', lines[i])), len(lines))
+			for i in range(start + 1, end):
+				if key_re.match(lines[i]):
+					if lines[i].strip() == f'{key} = {value_toml}':
+						return
+					lines[i] = f'{key} = {value_toml}'
+					break
+			else:
+				lines.insert(start + 1, f'{key} = {value_toml}')
+	os.makedirs(os.path.dirname(path), exist_ok=True)
+	with open(path, 'w', encoding='utf-8') as f:
+		f.write('\n'.join(lines) + '\n')
+
+
+def sync_claude_json(dst_dir: str) -> None:
+	src_path = os.path.join(home_dir(), '.claude.json')
+	dst_path = os.path.join(dst_dir, '.claude.json')
+	src = read_json(src_path, {})
+	dst = read_json(dst_path, {})
+	if not isinstance(src, dict):
+		src = {}
+	if not isinstance(dst, dict):
+		dst = {}
+	changed = False
+	if isinstance(src.get('mcpServers'), dict):
+		cur_mcp = dst.get('mcpServers') if isinstance(dst.get('mcpServers'), dict) else {}
+		merged = dict(cur_mcp)
+		merged.update(src['mcpServers'])
+		if merged != cur_mcp:
+			dst['mcpServers'] = merged
+			changed = True
+	if isinstance(src.get('projects'), dict):
+		dst_proj = dst.get('projects') if isinstance(dst.get('projects'), dict) else {}
+		for ppath, pdata in src['projects'].items():
+			if not isinstance(pdata, dict):
+				continue
+			dp = dict(dst_proj.get(ppath) or {}) if isinstance(dst_proj.get(ppath), dict) else {}
+			for safe_key in ('disabledMcpServers', 'hasTrustDialogAccepted', 'allowedTools'):
+				if safe_key in pdata and safe_key not in dp:
+					dp[safe_key] = pdata[safe_key]
+					changed = True
+			if dp:
+				dst_proj[ppath] = dp
+		if dst_proj:
+			dst['projects'] = dst_proj
+	if changed or not os.path.isfile(dst_path):
+		write_json_atomic(dst_path, dst, mode=0o600)
+
+
+def sync_account_dir(agent: str, name: str) -> str:
+	if name == 'default':
+		return account_dir(agent, 'default')
+	dst = account_dir(agent, name)
+	src = account_dir(agent, 'default')
+	os.makedirs(dst, mode=0o700, exist_ok=True)
+	with contextlib.suppress(OSError):
+		os.chmod(dst, 0o700)
+
+	if agent == 'claude':
+		for fn in ('CLAUDE.md', 'settings.json', 'settings.local.json'):
+			ensure_symlink(os.path.join(src, fn), os.path.join(dst, fn))
+		sync_dir_symlinks(os.path.join(src, 'skills'), os.path.join(dst, 'skills'))
+		sync_dir_symlinks(os.path.join(src, 'agents'), os.path.join(dst, 'agents'))
+		os.makedirs(os.path.join(dst, 'projects'), exist_ok=True)
+		sync_claude_json(dst)
+	elif agent == 'codex':
+		for fn in ('AGENTS.md', 'hooks.json'):
+			ensure_symlink(os.path.join(src, fn), os.path.join(dst, fn))
+		sync_dir_symlinks(os.path.join(src, 'skills'), os.path.join(dst, 'skills'))
+		sync_dir_symlinks(os.path.join(src, 'agents'), os.path.join(dst, 'agents'))
+		dst_cfg = os.path.join(dst, 'config.toml')
+		src_cfg = os.path.join(src, 'config.toml')
+		if not os.path.isfile(dst_cfg) and os.path.isfile(src_cfg):
+			shutil.copyfile(src_cfg, dst_cfg)
+		ensure_toml_kv(dst_cfg, None, 'cli_auth_credentials_store', '"file"')
+		ensure_toml_kv(dst_cfg, None, 'mcp_oauth_credentials_store', '"file"')
+	elif agent == 'copilot':
+		for fn in ('copilot-instructions.md', 'settings.json', 'mcp-config.json'):
+			ensure_symlink(os.path.join(src, fn), os.path.join(dst, fn))
+		ensure_symlink(os.path.join(src, 'hooks'), os.path.join(dst, 'hooks'))
+		sync_dir_symlinks(os.path.join(src, 'skills'), os.path.join(dst, 'skills'))
+		sync_dir_symlinks(os.path.join(src, 'agents'), os.path.join(dst, 'agents'))
+		os.makedirs(os.path.join(dst, 'gh'), mode=0o700, exist_ok=True)
+		dst_cfg = os.path.join(dst, 'config.json')
+		cfg = read_jsonc(dst_cfg, {})
+		if not isinstance(cfg, dict):
+			cfg = {}
+		if cfg.get('storeTokenPlaintext') is not True:
+			cfg['storeTokenPlaintext'] = True
+			write_json_atomic(dst_cfg, cfg, mode=0o600)
+	elif agent == 'cursor':
+		home = os.path.expanduser('~')
+		os.makedirs(os.path.join(dst, 'cursor', 'rules'), mode=0o700, exist_ok=True)
+		os.makedirs(os.path.join(dst, 'hooks'), exist_ok=True)
+		ensure_symlink(os.path.join(src, 'hooks', 'claude.json'), os.path.join(dst, 'hooks', 'claude.json'))
+		ensure_symlink(
+			os.path.join(home, '.cursor', 'rules', 'global-instructions.mdc'),
+			os.path.join(dst, 'cursor', 'rules', 'global-instructions.mdc'),
+		)
+		sync_dir_symlinks(os.path.join(home, '.cursor', 'skills-cursor'), os.path.join(dst, 'cursor', 'skills-cursor'))
+		sync_dir_symlinks(os.path.join(src, 'agents'), os.path.join(dst, 'agents'))
+		dst_cfg = os.path.join(dst, 'config.toml')
+		src_cfg = os.path.join(src, 'config.toml')
+		if not os.path.isfile(dst_cfg) and os.path.isfile(src_cfg):
+			shutil.copyfile(src_cfg, dst_cfg)
+		ensure_toml_kv(dst_cfg, 'compat.claude', 'hooks', 'false')
+		ensure_toml_kv(dst_cfg, 'cli', 'channel', '"unified"')
+	elif agent == 'agy':
+		os.makedirs(os.path.join(dst, 'config'), exist_ok=True)
+		os.makedirs(os.path.join(dst, 'antigravity-cli'), mode=0o700, exist_ok=True)
+		for fn in ('GEMINI.md', 'hooks.json', 'mcp_config.json'):
+			ensure_symlink(os.path.join(src, 'config', fn), os.path.join(dst, 'config', fn))
+		sync_dir_symlinks(os.path.join(src, 'config', 'skills'), os.path.join(dst, 'config', 'skills'))
+		sync_dir_symlinks(os.path.join(src, 'config', 'agents'), os.path.join(dst, 'config', 'agents'))
+	elif agent == 'vibe':
+		for fn in ('AGENTS.md', 'hooks.toml'):
+			ensure_symlink(os.path.join(src, fn), os.path.join(dst, fn))
+		sync_dir_symlinks(os.path.join(src, 'skills'), os.path.join(dst, 'skills'))
+		sync_dir_symlinks(os.path.join(src, 'agents'), os.path.join(dst, 'agents'))
+		dst_cfg = os.path.join(dst, 'config.toml')
+		src_cfg = os.path.join(src, 'config.toml')
+		if not os.path.isfile(dst_cfg) and os.path.isfile(src_cfg):
+			shutil.copyfile(src_cfg, dst_cfg)
+
+	return dst
+
+
+def cmd_ls(a: argparse.Namespace) -> int:
+	targets = [canonical_agent(a.agent)] if a.agent else list(AGENTS)
+	rows = []
+	for ag in targets:
+		for acct in list_accounts(ag):
+			st = get_state_entry(ag, acct['name'])
+			logged = has_local_login(ag, acct)
+			rows.append(
+				{
+					**acct,
+					'logged_in': st.get('logged_in', logged) if st else logged,
+					'exhausted': bool(st.get('exhausted', False)),
+					'has_credits': st.get('has_credits'),
+					'summary': fmt_quota_summary(st) if st else ('signed in' if logged else 'not signed in'),
+				}
+			)
+	if a.json:
+		print(json.dumps(rows, indent=2))
+		return 0
+	for ag in targets:
+		ag_rows = [r for r in rows if r['agent'] == ag]
+		if not a.agent and len(ag_rows) == 1 and not ag_rows[0]['exists']:
+			continue
+		for r in ag_rows:
+			flags = []
+			if not r['enabled']:
+				flags.append('disabled')
+			if r['label']:
+				flags.append(r['label'])
+			tag = f' ({", ".join(flags)})' if flags else ''
+			print(f'{ag:8} {r["name"]:14}{tag:20}  {r["summary"]:36}  {r["dir"].replace(home_dir(), "~", 1)}')
+	return 0
+
+
+def cmd_add(a: argparse.Namespace) -> int:
+	ag = canonical_agent(a.agent)
+	name = validate_account_name(a.name)
+	roster = load_roster()
+	cfg = roster['agents'].setdefault(ag, {'order': ['default'], 'accounts': {}})
+	order = cfg.setdefault('order', ['default'])
+	if 'default' not in order:
+		order.insert(0, 'default')
+	if name in order:
+		order.remove(name)
+	if a.priority is not None:
+		idx = max(0, min(len(order), a.priority))
+		order.insert(idx, name)
+	else:
+		order.append(name)
+	accts = cfg.setdefault('accounts', {})
+	entry = accts.get(name) if isinstance(accts.get(name), dict) else {}
+	entry['enabled'] = not a.disabled
+	if a.label is not None:
+		entry['label'] = a.label
+	if a.provider:
+		entry['provider'] = a.provider
+	if a.base_url:
+		entry['base_url'] = a.base_url
+	if a.model:
+		entry['model'] = a.model
+	accts[name] = entry
+	save_roster(roster)
+	dst = account_dir(ag, name)
+	if not a.no_sync:
+		sync_account_dir(ag, name)
+	else:
+		os.makedirs(dst, mode=0o700, exist_ok=True)
+	if a.provider:
+		with open(os.path.join(dst, '.provider'), 'w', encoding='utf-8') as f:
+			f.write(a.provider + '\n')
+	print(f'added {ag} account {name}: {dst.replace(home_dir(), "~", 1)}')
+	if a.login:
+		return run_login(ag, name, oidc=a.oidc)
+	print(f'run `agent-accounts login {ag} {name}` to sign in')
+	return 0
+
+
+def cmd_rm(a: argparse.Namespace) -> int:
+	ag = canonical_agent(a.agent)
+	name = validate_account_name(a.name)
+	roster = load_roster()
+	cfg = roster['agents'].get(ag)
+	if isinstance(cfg, dict):
+		if isinstance(cfg.get('order'), list) and name in cfg['order']:
+			cfg['order'] = [x for x in cfg['order'] if x != name]
+		if isinstance(cfg.get('accounts'), dict):
+			cfg['accounts'].pop(name, None)
+		save_roster(roster)
+	with state_lock():
+		st = load_state()
+		if isinstance(st.get(ag), dict):
+			st[ag].pop(name, None)
+			save_state(st)
+	dst = account_dir(ag, name)
+	if a.delete_data and os.path.isdir(dst):
+		shutil.rmtree(dst)
+		print(f'removed {ag} account {name} and deleted {dst.replace(home_dir(), "~", 1)}')
+	else:
+		print(f'removed {ag} account {name} from roster (folder kept: {dst.replace(home_dir(), "~", 1)})')
+	return 0
+
+
+def cmd_order(a: argparse.Namespace) -> int:
+	ag = canonical_agent(a.agent)
+	known = {x['name'] for x in list_accounts(ag)}
+	new_order: list[str] = []
+	for n in a.names:
+		validate_account_name(n, allow_default=True)
+		if n not in known:
+			raise SystemExit(f'agent-accounts: unknown {ag} account {n!r}')
+		if n not in new_order:
+			new_order.append(n)
+	for n in [x['name'] for x in list_accounts(ag)]:
+		if n not in new_order:
+			new_order.append(n)
+	roster = load_roster()
+	cfg = roster['agents'].setdefault(ag, {'order': new_order, 'accounts': {}})
+	cfg['order'] = new_order
+	save_roster(roster)
+	print(f'{ag} order: {" ".join(new_order)}')
+	return 0
+
+
+def cmd_toggle(a: argparse.Namespace, enabled: bool) -> int:
+	ag = canonical_agent(a.agent)
+	name = validate_account_name(a.name, allow_default=True)
+	roster = load_roster()
+	cfg = roster['agents'].setdefault(ag, {'order': ['default'], 'accounts': {}})
+	accts = cfg.setdefault('accounts', {})
+	entry = accts.get(name) if isinstance(accts.get(name), dict) else {}
+	entry['enabled'] = enabled
+	accts[name] = entry
+	save_roster(roster)
+	print(f'{ag} {name}: {"enabled" if enabled else "disabled"}')
+	return 0
+
+
+def run_login(ag: str, name: str, *, oidc: bool = False) -> int:
+	accts = {x['name']: x for x in list_accounts(ag)}
+	if name not in accts:
+		raise SystemExit(f'agent-accounts: unknown {ag} account {name!r}; run `agent-accounts add {ag} {name}` first')
+	acct = accts[name]
+	if name != 'default':
+		sync_account_dir(ag, name)
+	update_state_entry(ag, name, {'checked_at': 0, 'exhausted': False, 'manual_exhausted_until': 0, 'error': None})
+	if ag == 'claude' and acct.get('provider') in ('deepseek', 'custom'):
+		import getpass
+
+		provider = acct['provider']
+		key = getpass.getpass(f'{provider} API key (stored 0600 in {acct["dir"]}/.api-key): ').strip()
+		if not key:
+			raise SystemExit('agent-accounts: empty API key')
+		kf = os.path.join(acct['dir'], '.api-key')
+		fd = os.open(kf, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+		with os.fdopen(fd, 'w', encoding='utf-8') as f:
+			f.write(key + '\n')
+		print(f'saved {provider} API key for {ag} account {name}')
+		return 0
+	set_v, unset_v = env_for_account(ag, acct, include_secrets=True)
+	env = apply_env(os.environ, set_v, unset_v)
+	if ag == 'claude':
+		cmd = ['claude', 'auth', 'login']
+	elif ag == 'codex':
+		cmd = ['codex', 'login']
+	elif ag == 'copilot':
+		cmd = ['copilot', 'login']
+	elif ag == 'cursor':
+		cmd = ['grok', 'login'] if shutil.which('grok') else ['cursor-agent', 'login']
+	elif ag == 'agy':
+		cmd = ['agy', 'login']
+	elif ag == 'vibe':
+		cmd = ['vibe'] if oidc else ['vibe', '--setup']
+		if oidc:
+			print('agent-accounts: run /login inside Vibe to sign in with OIDC', file=sys.stderr)
+	else:
+		raise SystemExit(f'agent-accounts: unsupported agent {ag}')
+	exe = shutil.which(cmd[0], path=env.get('PATH'))
+	if not exe:
+		raise SystemExit(f'agent-accounts: {cmd[0]} is not on PATH')
+	os.execve(exe, cmd, env)
+	return 0
+
+
+def cmd_login(a: argparse.Namespace) -> int:
+	ag = canonical_agent(a.agent)
+	name = validate_account_name(a.name, allow_default=True)
+	return run_login(ag, name, oidc=a.oidc)
+
+
+def cmd_sync(a: argparse.Namespace) -> int:
+	targets = [canonical_agent(a.agent)] if a.agent else list(AGENTS)
+	synced = 0
+	for ag in targets:
+		if not os.path.isdir(account_dir(ag, 'default')) and not os.path.isdir(os.path.join(accounts_root(), ag)):
+			continue
+		for acct in list_accounts(ag):
+			if acct['is_default']:
+				continue
+			sync_account_dir(ag, acct['name'])
+			synced += 1
+	if not a.quiet:
+		print(f'synced {synced} extra account(s)')
+	return 0
+
+
+def cmd_dirs(a: argparse.Namespace) -> int:
+	ag = canonical_agent(a.agent)
+	for acct in list_accounts(ag):
+		if a.extra_only and acct['is_default']:
+			continue
+		if a.existing_only and not acct['exists']:
+			continue
+		print(acct['dir'])
+	return 0
+
+
+def cmd_status(a: argparse.Namespace) -> int:
+	targets = [canonical_agent(a.agent)] if a.agent else list(AGENTS)
+	out = []
+	for ag in targets:
+		accts = list_accounts(ag)
+		if a.account:
+			accts = [x for x in accts if x['name'] == a.account]
+			if not accts:
+				raise SystemExit(f'agent-accounts: unknown {ag} account {a.account!r}')
+		elif not a.agent and len(accts) == 1 and not has_local_login(ag, accts[0]):
+			continue
+		for acct in accts:
+			st = probe_account(ag, acct, refresh=a.refresh, model=a.model)
+			out.append(
+				{
+					'agent': ag,
+					'account': acct['name'],
+					'dir': acct['dir'],
+					'enabled': acct['enabled'],
+					'label': acct['label'],
+					**st,
+				}
+			)
+	if a.json:
+		print(json.dumps(out, indent=2))
+		return 0
+	for row in out:
+		tag = f' ({row["label"]})' if row['label'] else ''
+		if not row['enabled']:
+			tag += ' [disabled]'
+		print(f'{row["agent"]:8} {row["account"]:14}{tag:18}  {fmt_quota_summary(row)}')
+	return 0
+
+
+def cmd_env(a: argparse.Namespace) -> int:
+	ag = canonical_agent(a.agent)
+	res = select_account(
+		ag,
+		requested=a.account,
+		session_id=a.session,
+		continue_cwd=a.cwd if a.cont else None,
+		model=a.model,
+		refresh=a.refresh,
+	)
+	if a.json:
+		print(json.dumps(res, indent=2))
+		return 0
+	if not a.quiet:
+		emit_switch_notice(res)
+	if a.sh:
+		for k in res['unset']:
+			print(f'unset {k}')
+		for k, v in res['env'].items():
+			print(f'export {k}={shlex.quote(v)}')
+		return 0
+	for k, v in res['env'].items():
+		print(f'{k}={v}')
+	return 0
+
+
+def emit_switch_notice(res: dict[str, Any]) -> None:
+	if res.get('switched_from'):
+		print(
+			f'agent-accounts: {res["agent"]} {res["switched_from"]} is empty ({res["reason"]}) -> using {res["account"]}',
+			file=sys.stderr,
+		)
+	elif res.get('all_exhausted'):
+		print(
+			f'agent-accounts: all {res["agent"]} accounts are empty ({res["reason"]}) -> using {res["account"]}',
+			file=sys.stderr,
+		)
+	elif res.get('session_owner') and res.get('exhausted'):
+		print(
+			f'agent-accounts: session belongs to {res["agent"]} {res["account"]}, which is empty ({res["reason"]})',
+			file=sys.stderr,
+		)
+
+
+def cmd_pick(a: argparse.Namespace) -> int:
+	ag = canonical_agent(a.agent)
+	accts = list_accounts(ag)
+	print('auto\tauto (first account with quota)')
+	for acct in accts:
+		st = (
+			probe_account(ag, acct, refresh=a.refresh)
+			if (a.refresh or len(accts) > 1) and has_local_login(ag, acct)
+			else get_state_entry(ag, acct['name'])
+		)
+		label = f' [{acct["label"]}]' if acct['label'] else ''
+		if not acct['enabled']:
+			label += ' [disabled]'
+		summary = fmt_quota_summary(st) if st else ('signed in' if has_local_login(ag, acct) else 'not signed in')
+		print(f'{acct["name"]}\t{acct["name"]}{label}  —  {summary}')
+	return 0
+
+
+def cmd_mark_exhausted(a: argparse.Namespace) -> int:
+	ag = canonical_agent(a.agent)
+	name = validate_account_name(a.name, allow_default=True)
+	now = time.time()
+	until = now + DEFAULT_COOLDOWN
+	if a.until:
+		try:
+			secs = float(a.until)
+			until = secs if secs > 1_000_000_000 else now + secs
+		except ValueError:
+			parsed = parse_iso_epoch(a.until)
+			if parsed is None:
+				raise SystemExit(f'agent-accounts: invalid --until value {a.until!r}') from None
+			until = parsed
+	update_state_entry(
+		ag,
+		name,
+		{
+			'exhausted': True,
+			'manual_exhausted_until': until,
+			'manual_reason': a.reason or 'limit hit',
+			'min_reset_at': until,
+		},
+	)
+	return 0
+
+
+def cmd_clear(a: argparse.Namespace) -> int:
+	ag = canonical_agent(a.agent)
+	with state_lock():
+		st = load_state()
+		if a.name:
+			name = validate_account_name(a.name, allow_default=True)
+			if isinstance(st.get(ag), dict):
+				st[ag].pop(name, None)
+		else:
+			st.pop(ag, None)
+		save_state(st)
+	return 0
+
+
+def cmd_which(a: argparse.Namespace) -> int:
+	ag = canonical_agent(a.agent)
+	if a.pid is not None:
+		try:
+			with open(f'/proc/{a.pid}/environ', 'rb') as f:
+				raw = f.read().split(b'\0')
+		except OSError:
+			print('default')
+			return 0
+		penv = {}
+		for item in raw:
+			if b'=' in item:
+				k, v = item.split(b'=', 1)
+				penv[k.decode('utf-8', 'replace')] = v.decode('utf-8', 'replace')
+		if penv.get('AGENT_ACCOUNT'):
+			print(penv['AGENT_ACCOUNT'])
+			return 0
+		var_map = {
+			'claude': 'CLAUDE_CONFIG_DIR',
+			'codex': 'CODEX_HOME',
+			'copilot': 'COPILOT_HOME',
+			'cursor': 'GROK_HOME',
+			'agy': 'ANTIGRAVITY_GEMINI_DIR',
+			'vibe': 'VIBE_HOME',
+		}
+		target = penv.get(var_map[ag])
+		if not target:
+			print('default')
+			return 0
+		target = os.path.abspath(target)
+	elif a.dir:
+		target = os.path.abspath(os.path.expanduser(a.dir))
+	else:
+		target = ''
+	for acct in list_accounts(ag):
+		if os.path.abspath(acct['dir']) == target:
+			print(acct['name'])
+			return 0
+	print(os.path.basename(target) if target else 'default')
+	return 0
+
+
+def cmd_exec(a: argparse.Namespace) -> int:
+	ag = canonical_agent(a.agent)
+	cmd = list(a.cmd)
+	if cmd and cmd[0] == '--':
+		cmd = cmd[1:]
+	if not cmd:
+		raise SystemExit('agent-accounts exec: missing command')
+
+	if not a.retry_on_limit or (a.account and a.account != 'auto'):
+		res = select_account(
+			ag,
+			requested=a.account,
+			session_id=a.session,
+			continue_cwd=a.cwd if a.cont else None,
+			model=a.model,
+			refresh=a.refresh,
+			include_secrets=True,
+		)
+		if not a.quiet:
+			emit_switch_notice(res)
+		env = apply_env(os.environ, res['env'], res['unset'])
+		exe = shutil.which(cmd[0], path=env.get('PATH'))
+		if not exe:
+			raise SystemExit(f'agent-accounts: {cmd[0]} is not on PATH')
+		os.execve(exe, cmd, env)
+
+	tried: set[str] = set()
+	stdin_data = sys.stdin.buffer.read() if not sys.stdin.isatty() else None
+	max_attempts = max(1, len([x for x in list_accounts(ag) if x['enabled']]))
+	last_rc = 1
+	for _ in range(max_attempts):
+		res = select_account(
+			ag,
+			requested=None,
+			session_id=a.session,
+			continue_cwd=a.cwd if a.cont else None,
+			model=a.model,
+			refresh=a.refresh,
+			include_secrets=True,
+		)
+		acct_name = res['account']
+		if acct_name in tried:
+			break
+		tried.add(acct_name)
+		if not a.quiet:
+			emit_switch_notice(res)
+		env = apply_env(os.environ, res['env'], res['unset'])
+		proc = subprocess.run(cmd, input=stdin_data, capture_output=True, env=env, check=False)
+		last_rc = proc.returncode
+		combined = (proc.stderr + proc.stdout).decode('utf-8', 'replace')
+		if proc.returncode != 0 and LIMIT_RE.search(combined) and len(tried) < max_attempts:
+			update_state_entry(
+				ag,
+				acct_name,
+				{
+					'exhausted': True,
+					'manual_exhausted_until': time.time() + DEFAULT_COOLDOWN,
+					'manual_reason': 'runtime quota limit',
+					'min_reset_at': time.time() + DEFAULT_COOLDOWN,
+				},
+			)
+			if not a.quiet:
+				print(f'agent-accounts: {ag} {acct_name} hit quota limit; trying next account', file=sys.stderr)
+			continue
+		if proc.stdout:
+			sys.stdout.buffer.write(proc.stdout)
+			sys.stdout.buffer.flush()
+		if proc.stderr:
+			sys.stderr.buffer.write(proc.stderr)
+			sys.stderr.buffer.flush()
+		return proc.returncode
+	return last_rc
+
+
+def main() -> int:
+	ap = argparse.ArgumentParser(
+		description=(__doc__ or '').split('\n')[0], formatter_class=argparse.RawDescriptionHelpFormatter
+	)
+	ap.epilog = (__doc__ or '').split('\n', 2)[2]
+	sp = ap.add_subparsers(dest='sub', required=True)
+
+	p = sp.add_parser('ls', help='list accounts')
+	p.add_argument('agent', nargs='?')
+	p.add_argument('--json', action='store_true')
+
+	p = sp.add_parser('add', help='add an extra account')
+	p.add_argument('agent')
+	p.add_argument('name')
+	p.add_argument('--label')
+	p.add_argument('--priority', type=int)
+	p.add_argument('--provider', choices=['anthropic', 'deepseek', 'custom'])
+	p.add_argument('--base-url')
+	p.add_argument('--model')
+	p.add_argument('--disabled', action='store_true', help='exclude from auto-selection (manual choice only)')
+	p.add_argument('--login', action='store_true')
+	p.add_argument('--oidc', action='store_true')
+	p.add_argument('--no-sync', action='store_true')
+
+	p = sp.add_parser('rm', help='remove an extra account')
+	p.add_argument('agent')
+	p.add_argument('name')
+	p.add_argument('--delete-data', action='store_true')
+
+	p = sp.add_parser('order', help='set account priority order')
+	p.add_argument('agent')
+	p.add_argument('names', nargs='+')
+
+	p = sp.add_parser('enable', help='enable an account for auto-selection')
+	p.add_argument('agent')
+	p.add_argument('name')
+
+	p = sp.add_parser('disable', help='disable an account from auto-selection')
+	p.add_argument('agent')
+	p.add_argument('name')
+
+	p = sp.add_parser('login', help='sign in inside an account environment')
+	p.add_argument('agent')
+	p.add_argument('name')
+	p.add_argument('--oidc', action='store_true')
+
+	p = sp.add_parser('sync', help='sync shared configs into extra account dirs')
+	p.add_argument('agent', nargs='?')
+	p.add_argument('--quiet', action='store_true')
+
+	p = sp.add_parser('dirs', help='print account config directories')
+	p.add_argument('agent')
+	p.add_argument('--extra-only', action='store_true')
+	p.add_argument('--existing-only', action='store_true')
+
+	p = sp.add_parser('status', help='check quota and credit status')
+	p.add_argument('agent', nargs='?')
+	p.add_argument('--account', '-a')
+	p.add_argument('--model', '-m')
+	p.add_argument('--refresh', action='store_true')
+	p.add_argument('--json', action='store_true')
+
+	p = sp.add_parser('env', help='resolve account environment variables')
+	p.add_argument('agent')
+	p.add_argument('--account', '-a')
+	p.add_argument('--auto', action='store_true')
+	p.add_argument('--session')
+	p.add_argument('--continue', dest='cont', action='store_true')
+	p.add_argument('--cwd', default=os.getcwd())
+	p.add_argument('--model', '-m')
+	p.add_argument('--refresh', action='store_true')
+	p.add_argument('--sh', action='store_true')
+	p.add_argument('--json', action='store_true')
+	p.add_argument('--quiet', '-q', action='store_true')
+
+	p = sp.add_parser('pick', help='print tab-separated rows for fzf selection')
+	p.add_argument('agent')
+	p.add_argument('--refresh', action='store_true')
+
+	p = sp.add_parser('mark-exhausted', help='mark an account exhausted in cache')
+	p.add_argument('agent')
+	p.add_argument('name')
+	p.add_argument('--until')
+	p.add_argument('--reason')
+
+	p = sp.add_parser('clear', help='clear cached quota/exhaustion state')
+	p.add_argument('agent')
+	p.add_argument('name', nargs='?')
+
+	p = sp.add_parser('which', help='identify account name for a PID or config dir')
+	p.add_argument('agent')
+	p.add_argument('--pid', type=int)
+	p.add_argument('--dir')
+
+	p = sp.add_parser('exec', help='execute command in selected account environment')
+	p.add_argument('agent')
+	p.add_argument('--account', '-a')
+	p.add_argument('--auto', action='store_true')
+	p.add_argument('--session')
+	p.add_argument('--continue', dest='cont', action='store_true')
+	p.add_argument('--cwd', default=os.getcwd())
+	p.add_argument('--model', '-m')
+	p.add_argument('--refresh', action='store_true')
+	p.add_argument('--retry-on-limit', action='store_true')
+	p.add_argument('--quiet', '-q', action='store_true')
+
+	argv = sys.argv[1:]
+	exec_cmd: list[str] | None = None
+	if argv and argv[0] == 'exec':
+		if '--' in argv[1:]:
+			idx = argv.index('--', 1)
+			argv, exec_cmd = argv[:idx], argv[idx + 1 :]
+		else:
+			# Split at first non-option token after `exec AGENT`.
+			opts_with_val = {'--account', '-a', '--session', '--cwd', '--model', '-m'}
+			i = 2
+			while i < len(argv):
+				tok = argv[i]
+				if tok in opts_with_val:
+					i += 2
+				elif tok.startswith('-'):
+					i += 1
+				else:
+					break
+			argv, exec_cmd = argv[:i], argv[i:]
+
+	a = ap.parse_args(argv)
+	if a.sub == 'exec':
+		a.cmd = exec_cmd or []
+	if a.sub == 'ls':
+		return cmd_ls(a)
+	if a.sub == 'add':
+		return cmd_add(a)
+	if a.sub == 'rm':
+		return cmd_rm(a)
+	if a.sub == 'order':
+		return cmd_order(a)
+	if a.sub == 'enable':
+		return cmd_toggle(a, True)
+	if a.sub == 'disable':
+		return cmd_toggle(a, False)
+	if a.sub == 'login':
+		return cmd_login(a)
+	if a.sub == 'sync':
+		return cmd_sync(a)
+	if a.sub == 'dirs':
+		return cmd_dirs(a)
+	if a.sub == 'status':
+		return cmd_status(a)
+	if a.sub == 'env':
+		return cmd_env(a)
+	if a.sub == 'pick':
+		return cmd_pick(a)
+	if a.sub == 'mark-exhausted':
+		return cmd_mark_exhausted(a)
+	if a.sub == 'clear':
+		return cmd_clear(a)
+	if a.sub == 'which':
+		return cmd_which(a)
+	if a.sub == 'exec':
+		return cmd_exec(a)
+	return 2
+
+
+if __name__ == '__main__':
+	sys.exit(main())

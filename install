@@ -4,17 +4,34 @@
 set -eu
 cd "$(dirname "$0")"
 if [ "${1:-}" = --agents ]; then
+    accts=${AGENT_ACCOUNTS_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/agent-accounts}
     for f in agents/*/agents/* agents/*/*/agents/*; do
         rel=${f#agents/}
+        top=${rel%%/*}
+        sub=${rel#*/}
         dest=$HOME/.$rel
-        [ -d "$HOME/.${rel%%/*}" ] || continue
-        if [ -e "$dest" ] && [ ! -L "$dest" ]; then
-            echo "left alone: $dest is not a link"
-            continue
+        if [ -d "$HOME/.$top" ]; then
+            if [ -e "$dest" ] && [ ! -L "$dest" ]; then
+                echo "left alone: $dest is not a link"
+            else
+                mkdir -p "${dest%/*}"
+                ln -sfn "$PWD/$f" "$dest"
+                echo "linked: $dest"
+            fi
         fi
-        mkdir -p "${dest%/*}"
-        ln -sfn "$PWD/$f" "$dest"
-        echo "linked: $dest"
+        key=$top
+        [ "$key" = gemini ] && key=agy
+        [ "$key" = grok ] && key=cursor
+        for d in "$accts/$key"/*/; do
+            [ -d "$d" ] || continue
+            adest=${d%/}/$sub
+            if [ -e "$adest" ] && [ ! -L "$adest" ]; then
+                continue
+            fi
+            mkdir -p "${adest%/*}"
+            ln -sfn "$PWD/$f" "$adest"
+            echo "linked: $adest"
+        done
     done
     exit 0
 fi

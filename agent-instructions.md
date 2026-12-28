@@ -40,7 +40,7 @@ Use these instead of writing the same heredoc, loop or ssh line again. Each has 
 - **Bot pull requests**: `gh-dependabot [--owner OWNER | REPO…] [--merge]`; `--merge` (only when the user asked
   for merging) takes the green ones.
 - **GitHub vs Codeberg mirrors**: `forge-diff [--owner OWNER | REPO…] --tea-login NAME`.
-- **Claude usage limits**: `claude-usage [--fail-above 80]` before many agents or a long job; call it rarely.
+- **Claude usage & accounts**: `claude-usage [--all] [--fail-above 80]` before big jobs; `agent-accounts ls|add|login|status|exec` for multi-account switching.
 - **JSON**: `jshape FILE` (or stdin) for the structure, then `jq` (`gh … --jq`) for the values; `jshape --paths`
   for greppable `.a.b[3] = v` lines. Never `python3 -c 'import json…'` to pick a field.
 - **Markdown files**: after writing a `.md` file, run `mdfmt FILE…` (`--check` only lists files that need it):
