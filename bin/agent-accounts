@@ -43,6 +43,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
 
@@ -206,6 +207,14 @@ def read_json(path: str, default: Any) -> Any:
 		return default
 
 
+def _as_dict(v: Any) -> dict[str, Any]:
+	return v if isinstance(v, dict) else {}
+
+
+def _as_list(v: Any) -> list[Any]:
+	return v if isinstance(v, list) else []
+
+
 def strip_jsonc(text: str) -> str:
 	out = []
 	in_str = False
@@ -333,11 +342,9 @@ def get_state_entry(agent: str, name: str) -> dict[str, Any]:
 
 def list_accounts(agent: str) -> list[dict[str, Any]]:
 	roster = load_roster()
-	cfg = roster['agents'].get(agent)
-	if not isinstance(cfg, dict):
-		cfg = {}
-	raw_order = cfg.get('order') if isinstance(cfg.get('order'), list) else []
-	meta = cfg.get('accounts') if isinstance(cfg.get('accounts'), dict) else {}
+	cfg = _as_dict(roster['agents'].get(agent))
+	raw_order = _as_list(cfg.get('order'))
+	meta = _as_dict(cfg.get('accounts'))
 
 	ordered: list[str] = []
 	for n in raw_order:
@@ -358,9 +365,9 @@ def list_accounts(agent: str) -> list[dict[str, Any]]:
 
 	out = []
 	for name in ordered:
-		info = meta.get(name) if isinstance(meta.get(name), dict) else {}
+		info = _as_dict(meta.get(name))
 		d = account_dir(agent, name)
-		extra_env = info.get('env') if isinstance(info.get('env'), dict) else {}
+		extra_env = _as_dict(info.get('env'))
 		provider = str(info.get('provider') or '')
 		if not provider and agent == 'claude' and os.path.isfile(os.path.join(d, '.provider')):
 			with contextlib.suppress(OSError), open(os.path.join(d, '.provider'), encoding='utf-8') as f:
@@ -485,7 +492,7 @@ def env_for_account(
 	return env, unset
 
 
-def apply_env(base: dict[str, str], set_vars: dict[str, str], unset_vars: list[str]) -> dict[str, str]:
+def apply_env(base: Mapping[str, str], set_vars: dict[str, str], unset_vars: list[str]) -> dict[str, str]:
 	out = dict(base)
 	for k in unset_vars:
 		out.pop(k, None)
@@ -690,7 +697,7 @@ def parse_claude_usage(u: dict[str, Any], model: str | None = None) -> dict[str,
 
 def parse_codex_usage(u: dict[str, Any], model: str | None = None) -> dict[str, Any]:
 	windows: list[dict[str, Any]] = []
-	rl = u.get('rate_limit') if isinstance(u.get('rate_limit'), dict) else {}
+	rl = _as_dict(u.get('rate_limit'))
 	for key, default_label in (('primary_window', 'primary'), ('secondary_window', 'secondary')):
 		w = rl.get(key)
 		if isinstance(w, dict) and w.get('used_percent') is not None:
@@ -706,7 +713,7 @@ def parse_codex_usage(u: dict[str, Any], model: str | None = None) -> dict[str, 
 				}
 			)
 
-	credits = u.get('credits') if isinstance(u.get('credits'), dict) else {}
+	credits = _as_dict(u.get('credits'))
 	has_credits = False
 	credits_note = 'no credits'
 	if credits.get('unlimited') is True:
@@ -728,8 +735,8 @@ def parse_codex_usage(u: dict[str, Any], model: str | None = None) -> dict[str, 
 def parse_copilot_usage(u: dict[str, Any], model: str | None = None) -> dict[str, Any]:
 	windows: list[dict[str, Any]] = []
 	resets_at = parse_iso_epoch(u.get('quota_reset_date'))
-	snaps = u.get('quota_snapshots') if isinstance(u.get('quota_snapshots'), dict) else {}
-	prem = snaps.get('premium_interactions') if isinstance(snaps.get('premium_interactions'), dict) else {}
+	snaps = _as_dict(u.get('quota_snapshots'))
+	prem = _as_dict(snaps.get('premium_interactions'))
 	has_credits = False
 	credits_note = 'no overage'
 	explicit_blocked = False
@@ -835,7 +842,7 @@ def parse_agy_usage(
 
 
 def parse_vibe_usage(account_data: dict[str, Any], model: str | None = None) -> dict[str, Any]:
-	budget = account_data.get('budget') if isinstance(account_data.get('budget'), dict) else {}
+	budget = _as_dict(account_data.get('budget'))
 	windows: list[dict[str, Any]] = []
 	has_credits = False
 	credits_note = 'payg off'
@@ -1001,21 +1008,23 @@ def probe_vibe_server(env: dict[str, str]) -> dict[str, Any] | None:
 		text=True,
 	)
 	try:
-		assert p.stdin is not None and p.stdout is not None
+		stdin = p.stdin
+		stdout = p.stdout
+		assert stdin is not None and stdout is not None
 
 		def send(obj: dict[str, Any]) -> None:
-			p.stdin.write(json.dumps(obj) + '\n')
-			p.stdin.flush()
+			stdin.write(json.dumps(obj) + '\n')
+			stdin.flush()
 
 		def wait_id(req_id: str, deadline: float) -> dict[str, Any] | None:
 			import select
 
 			while time.time() < deadline:
 				rem = max(0.05, deadline - time.time())
-				ready, _, _ = select.select([p.stdout], [], [], rem)
+				ready, _, _ = select.select([stdout], [], [], rem)
 				if not ready:
 					return None
-				line = p.stdout.readline()
+				line = stdout.readline()
 				if not line:
 					return None
 				with contextlib.suppress(ValueError):
@@ -1105,19 +1114,20 @@ def probe_live(agent: str, acct: dict[str, Any], *, model: str | None = None) ->
 			code, rhdrs, body = http_get_json(url, {'Authorization': f'Bearer {key}', 'Accept': 'application/json'})
 			if code == 200 and isinstance(body, dict):
 				avail = body.get('is_available') is True
-				infos = body.get('balance_infos') if isinstance(body.get('balance_infos'), list) else []
+				infos = _as_list(body.get('balance_infos'))
 				total = 0.0
 				parts = []
 				for b in infos:
 					if isinstance(b, dict):
 						tb = b.get('total_balance')
 						cur = b.get('currency') or ''
-						try:
-							val = float(tb)
-							total += val
-							parts.append(f'{tb} {cur}'.strip())
-						except (TypeError, ValueError):
-							pass
+						if isinstance(tb, (int, float, str)):
+							try:
+								val = float(tb)
+								total += val
+								parts.append(f'{tb} {cur}'.strip())
+							except ValueError:
+								pass
 				has_bal = avail and (total > 0 or not infos)
 				note = ', '.join(parts) if parts else ('balance available' if has_bal else 'balance empty')
 				return {
@@ -1200,7 +1210,7 @@ def probe_live(agent: str, acct: dict[str, Any], *, model: str | None = None) ->
 		auth = read_json(os.path.join(acct['dir'], 'auth.json'), None)
 		if not isinstance(auth, dict):
 			return {'logged_in': False, 'exhausted': False, 'error': 'not signed in', 'checked_at': now}
-		tokens = auth.get('tokens') if isinstance(auth.get('tokens'), dict) else {}
+		tokens = _as_dict(auth.get('tokens'))
 		tok = tokens.get('access_token')
 		if not tok:
 			if auth.get('OPENAI_API_KEY'):
@@ -1771,18 +1781,18 @@ def sync_claude_json(dst_dir: str) -> None:
 		dst = {}
 	changed = False
 	if isinstance(src.get('mcpServers'), dict):
-		cur_mcp = dst.get('mcpServers') if isinstance(dst.get('mcpServers'), dict) else {}
+		cur_mcp = _as_dict(dst.get('mcpServers'))
 		merged = dict(cur_mcp)
 		merged.update(src['mcpServers'])
 		if merged != cur_mcp:
 			dst['mcpServers'] = merged
 			changed = True
 	if isinstance(src.get('projects'), dict):
-		dst_proj = dst.get('projects') if isinstance(dst.get('projects'), dict) else {}
+		dst_proj = _as_dict(dst.get('projects'))
 		for ppath, pdata in src['projects'].items():
 			if not isinstance(pdata, dict):
 				continue
-			dp = dict(dst_proj.get(ppath) or {}) if isinstance(dst_proj.get(ppath), dict) else {}
+			dp = dict(_as_dict(dst_proj.get(ppath)))
 			for safe_key in ('disabledMcpServers', 'hasTrustDialogAccepted', 'allowedTools'):
 				if safe_key in pdata and safe_key not in dp:
 					dp[safe_key] = pdata[safe_key]
