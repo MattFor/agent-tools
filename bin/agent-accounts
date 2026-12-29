@@ -1800,8 +1800,18 @@ def sync_claude_json(dst_dir: str, *, provider: str = '') -> None:
 	if not isinstance(dst, dict):
 		dst = {}
 	changed = False
-	for top_key in ('hasCompletedOnboarding', 'theme'):
-		if top_key in src and top_key not in dst:
+	for top_key in (
+		'hasCompletedOnboarding',
+		'theme',
+		'autoUpdates',
+		'autoUpdatesProtectedForNative',
+		'installMethod',
+		'showExpandedTodos',
+		'hasSeenAutoModeEntryWarning',
+		'hasSeenAutoModeOutsideReadPrompt',
+		'hasSeenTasksHint',
+	):
+		if top_key in src and dst.get(top_key) != src[top_key]:
 			dst[top_key] = src[top_key]
 			changed = True
 	if provider and provider != 'anthropic' and dst.get('hasCompletedOnboarding') is not True:
@@ -1854,70 +1864,115 @@ def sync_account_dir(agent: str, name: str) -> str:
 			if cur_p != provider:
 				with open(pf, 'w', encoding='utf-8') as f:
 					f.write(provider + '\n')
-		for fn in ('CLAUDE.md', 'settings.json', 'settings.local.json'):
+		for fn in (
+			'CLAUDE.md',
+			'settings.json',
+			'settings.local.json',
+			'plugins',
+			'ponytail-statusline.sh',
+			'.ponytail-active',
+			'ponytail-modes',
+		):
 			ensure_symlink(os.path.join(src, fn), os.path.join(dst, fn))
 		sync_dir_symlinks(os.path.join(src, 'skills'), os.path.join(dst, 'skills'))
 		sync_dir_symlinks(os.path.join(src, 'agents'), os.path.join(dst, 'agents'))
 		os.makedirs(os.path.join(dst, 'projects'), exist_ok=True)
 		sync_claude_json(dst, provider=provider)
 	elif agent == 'codex':
-		for fn in ('AGENTS.md', 'hooks.json'):
+		for fn in ('AGENTS.md', 'hooks.json', 'plugins'):
 			ensure_symlink(os.path.join(src, fn), os.path.join(dst, fn))
 		sync_dir_symlinks(os.path.join(src, 'skills'), os.path.join(dst, 'skills'))
 		sync_dir_symlinks(os.path.join(src, 'agents'), os.path.join(dst, 'agents'))
 		dst_cfg = os.path.join(dst, 'config.toml')
 		src_cfg = os.path.join(src, 'config.toml')
-		if not os.path.isfile(dst_cfg) and os.path.isfile(src_cfg):
-			shutil.copyfile(src_cfg, dst_cfg)
+		if os.path.isfile(src_cfg) and (
+			not os.path.isfile(dst_cfg) or os.path.getmtime(src_cfg) > os.path.getmtime(dst_cfg)
+		):
+			with open(src_cfg, encoding='utf-8') as f:
+				text = f.read()
+			text = text.replace(os.path.join(src, 'hooks.json') + ':', os.path.join(dst, 'hooks.json') + ':')
+			with open(dst_cfg, 'w', encoding='utf-8') as f:
+				f.write(text)
 		ensure_toml_kv(dst_cfg, None, 'cli_auth_credentials_store', '"file"')
 		ensure_toml_kv(dst_cfg, None, 'mcp_oauth_credentials_store', '"file"')
 	elif agent == 'copilot':
-		for fn in ('copilot-instructions.md', 'settings.json', 'mcp-config.json'):
+		for fn in ('copilot-instructions.md', 'settings.json', 'mcp-config.json', 'hooks'):
 			ensure_symlink(os.path.join(src, fn), os.path.join(dst, fn))
-		ensure_symlink(os.path.join(src, 'hooks'), os.path.join(dst, 'hooks'))
 		sync_dir_symlinks(os.path.join(src, 'skills'), os.path.join(dst, 'skills'))
 		sync_dir_symlinks(os.path.join(src, 'agents'), os.path.join(dst, 'agents'))
 		os.makedirs(os.path.join(dst, 'gh'), mode=0o700, exist_ok=True)
 		dst_cfg = os.path.join(dst, 'config.json')
+		src_cfg = read_jsonc(os.path.join(src, 'config.json'), {})
 		cfg = read_jsonc(dst_cfg, {})
 		if not isinstance(cfg, dict):
 			cfg = {}
+		changed = False
+		if isinstance(src_cfg, dict):
+			for k, v in src_cfg.items():
+				if any(w in k.lower() for w in ('token', 'user', 'login', 'auth', 'account', 'secret', 'key')):
+					continue
+				if cfg.get(k) != v:
+					cfg[k] = v
+					changed = True
 		if cfg.get('storeTokenPlaintext') is not True:
 			cfg['storeTokenPlaintext'] = True
+			changed = True
+		if changed or not os.path.isfile(dst_cfg):
 			write_json_atomic(dst_cfg, cfg, mode=0o600)
 	elif agent == 'cursor':
 		home = os.path.expanduser('~')
 		os.makedirs(os.path.join(dst, 'cursor', 'rules'), mode=0o700, exist_ok=True)
 		os.makedirs(os.path.join(dst, 'hooks'), exist_ok=True)
 		ensure_symlink(os.path.join(src, 'hooks', 'claude.json'), os.path.join(dst, 'hooks', 'claude.json'))
+		ensure_symlink(os.path.join(src, 'installed-plugins'), os.path.join(dst, 'installed-plugins'))
 		ensure_symlink(
 			os.path.join(home, '.cursor', 'rules', 'global-instructions.mdc'),
 			os.path.join(dst, 'cursor', 'rules', 'global-instructions.mdc'),
 		)
+		ensure_symlink(
+			os.path.join(home, '.cursor', 'sandbox-policies'),
+			os.path.join(dst, 'cursor', 'sandbox-policies'),
+		)
 		sync_dir_symlinks(os.path.join(home, '.cursor', 'skills-cursor'), os.path.join(dst, 'cursor', 'skills-cursor'))
 		sync_dir_symlinks(os.path.join(src, 'agents'), os.path.join(dst, 'agents'))
+		src_cli = read_json(os.path.join(home, '.cursor', 'cli-config.json'), {})
+		dst_cli_path = os.path.join(dst, 'cursor', 'cli-config.json')
+		if isinstance(src_cli, dict) and src_cli:
+			dst_cli = read_json(dst_cli_path, {})
+			if not isinstance(dst_cli, dict):
+				dst_cli = {}
+			cli_changed = False
+			for k, v in src_cli.items():
+				if k in ('authInfo', 'privacyCache', 'serverConfigCache'):
+					continue
+				if dst_cli.get(k) != v:
+					dst_cli[k] = v
+					cli_changed = True
+			if cli_changed or not os.path.isfile(dst_cli_path):
+				write_json_atomic(dst_cli_path, dst_cli, mode=0o600)
 		dst_cfg = os.path.join(dst, 'config.toml')
 		src_cfg = os.path.join(src, 'config.toml')
-		if not os.path.isfile(dst_cfg) and os.path.isfile(src_cfg):
-			shutil.copyfile(src_cfg, dst_cfg)
-		ensure_toml_kv(dst_cfg, 'compat.claude', 'hooks', 'false')
-		ensure_toml_kv(dst_cfg, 'cli', 'channel', '"unified"')
+		if os.path.isfile(src_cfg):
+			ensure_symlink(src_cfg, dst_cfg)
+		else:
+			ensure_toml_kv(dst_cfg, 'compat.claude', 'hooks', 'false')
+			ensure_toml_kv(dst_cfg, 'cli', 'channel', '"unified"')
 	elif agent == 'agy':
 		os.makedirs(os.path.join(dst, 'config'), exist_ok=True)
 		os.makedirs(os.path.join(dst, 'antigravity-cli'), mode=0o700, exist_ok=True)
-		for fn in ('GEMINI.md', 'hooks.json', 'mcp_config.json'):
+		for fn in ('GEMINI.md', 'hooks.json', 'mcp_config.json', 'config.json', 'plugins'):
 			ensure_symlink(os.path.join(src, 'config', fn), os.path.join(dst, 'config', fn))
+		ensure_symlink(
+			os.path.join(src, 'antigravity-cli', 'settings.json'),
+			os.path.join(dst, 'antigravity-cli', 'settings.json'),
+		)
 		sync_dir_symlinks(os.path.join(src, 'config', 'skills'), os.path.join(dst, 'config', 'skills'))
 		sync_dir_symlinks(os.path.join(src, 'config', 'agents'), os.path.join(dst, 'config', 'agents'))
 	elif agent == 'vibe':
-		for fn in ('AGENTS.md', 'hooks.toml'):
+		for fn in ('AGENTS.md', 'hooks.toml', 'trusted_folders.toml', 'config.toml'):
 			ensure_symlink(os.path.join(src, fn), os.path.join(dst, fn))
 		sync_dir_symlinks(os.path.join(src, 'skills'), os.path.join(dst, 'skills'))
 		sync_dir_symlinks(os.path.join(src, 'agents'), os.path.join(dst, 'agents'))
-		dst_cfg = os.path.join(dst, 'config.toml')
-		src_cfg = os.path.join(src, 'config.toml')
-		if not os.path.isfile(dst_cfg) and os.path.isfile(src_cfg):
-			shutil.copyfile(src_cfg, dst_cfg)
 
 	return dst
 
