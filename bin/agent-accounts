@@ -1399,12 +1399,15 @@ def probe_account(
 	min_reset = cached.get('min_reset_at')
 	reset_passed = isinstance(min_reset, (int, float)) and min_reset > 0 and now >= min_reset
 
-	if not refresh:
+	local_logged = has_local_login(agent, acct)
+	login_changed = cached.get('logged_in') is not None and bool(cached.get('logged_in')) != local_logged
+
+	if not refresh and not login_changed:
 		if retry_after > now:
 			out = dict(cached)
 			if reset_passed:
 				out['exhausted'] = False
-			out.setdefault('logged_in', has_local_login(agent, acct))
+			out.setdefault('logged_in', local_logged)
 			out.setdefault('exhausted', False)
 			return out
 		if checked_at > 0 and (now - checked_at) < ttl and not (cached.get('exhausted') and reset_passed):
@@ -1787,7 +1790,7 @@ def ensure_toml_kv(path: str, table: str | None, key: str, value_toml: str) -> N
 		f.write('\n'.join(lines) + '\n')
 
 
-def sync_claude_json(dst_dir: str) -> None:
+def sync_claude_json(dst_dir: str, *, provider: str = '') -> None:
 	src_path = os.path.join(home_dir(), '.claude.json')
 	dst_path = os.path.join(dst_dir, '.claude.json')
 	src = read_json(src_path, {})
@@ -1797,6 +1800,13 @@ def sync_claude_json(dst_dir: str) -> None:
 	if not isinstance(dst, dict):
 		dst = {}
 	changed = False
+	for top_key in ('hasCompletedOnboarding', 'theme'):
+		if top_key in src and top_key not in dst:
+			dst[top_key] = src[top_key]
+			changed = True
+	if provider and provider != 'anthropic' and dst.get('hasCompletedOnboarding') is not True:
+		dst['hasCompletedOnboarding'] = True
+		changed = True
 	if isinstance(src.get('mcpServers'), dict):
 		cur_mcp = _as_dict(dst.get('mcpServers'))
 		merged = dict(cur_mcp)
@@ -1832,12 +1842,24 @@ def sync_account_dir(agent: str, name: str) -> str:
 		os.chmod(dst, 0o700)
 
 	if agent == 'claude':
+		roster = load_roster()
+		ag_cfg = _as_dict(roster['agents'].get('claude'))
+		acct_meta = _as_dict(_as_dict(ag_cfg.get('accounts')).get(name))
+		provider = str(acct_meta.get('provider') or '')
+		if provider and provider != 'anthropic':
+			pf = os.path.join(dst, '.provider')
+			cur_p = ''
+			with contextlib.suppress(OSError), open(pf, encoding='utf-8') as f:
+				cur_p = f.read().strip()
+			if cur_p != provider:
+				with open(pf, 'w', encoding='utf-8') as f:
+					f.write(provider + '\n')
 		for fn in ('CLAUDE.md', 'settings.json', 'settings.local.json'):
 			ensure_symlink(os.path.join(src, fn), os.path.join(dst, fn))
 		sync_dir_symlinks(os.path.join(src, 'skills'), os.path.join(dst, 'skills'))
 		sync_dir_symlinks(os.path.join(src, 'agents'), os.path.join(dst, 'agents'))
 		os.makedirs(os.path.join(dst, 'projects'), exist_ok=True)
-		sync_claude_json(dst)
+		sync_claude_json(dst, provider=provider)
 	elif agent == 'codex':
 		for fn in ('AGENTS.md', 'hooks.json'):
 			ensure_symlink(os.path.join(src, fn), os.path.join(dst, fn))
@@ -1907,13 +1929,14 @@ def cmd_ls(a: argparse.Namespace) -> int:
 		for acct in list_accounts(ag):
 			st = get_state_entry(ag, acct['name'])
 			logged = has_local_login(ag, acct)
+			use_st = st if (st and bool(st.get('logged_in', logged)) == logged) else {}
 			rows.append(
 				{
 					**acct,
-					'logged_in': st.get('logged_in', logged) if st else logged,
-					'exhausted': bool(st.get('exhausted', False)),
-					'has_credits': st.get('has_credits'),
-					'summary': fmt_quota_summary(st) if st else ('signed in' if logged else 'not signed in'),
+					'logged_in': logged,
+					'exhausted': bool(use_st.get('exhausted', False)),
+					'has_credits': use_st.get('has_credits'),
+					'summary': fmt_quota_summary(use_st) if use_st else ('signed in' if logged else 'not signed in'),
 				}
 			)
 	if a.json:
@@ -2044,7 +2067,11 @@ def run_login(ag: str, name: str, *, oidc: bool = False) -> int:
 	acct = accts[name]
 	if name != 'default':
 		sync_account_dir(ag, name)
-	update_state_entry(ag, name, {'checked_at': 0, 'exhausted': False, 'manual_exhausted_until': 0, 'error': None})
+	with state_lock():
+		st = load_state()
+		if isinstance(st.get(ag), dict):
+			st[ag].pop(name, None)
+			save_state(st)
 	if ag == 'claude' and acct.get('provider') in ('deepseek', 'custom'):
 		import getpass
 

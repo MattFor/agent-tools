@@ -57,6 +57,26 @@ def _default_claude_dir():
 	return d
 
 
+def _claude_provider(name, base):
+	try:
+		with open(os.path.join(base, '.provider')) as f:
+			p = f.read().strip()
+			if p:
+				return p
+	except OSError:
+		pass
+	try:
+		with open(os.path.join(accounts_root(), 'accounts.json')) as f:
+			roster = json.load(f)
+		acct = (((roster.get('agents') or {}).get('claude') or {}).get('accounts') or {}).get(name) or {}
+		p = str(acct.get('provider') or '').strip()
+		if p:
+			return p
+	except (OSError, ValueError, AttributeError):
+		pass
+	return 'anthropic'
+
+
 def list_claude_accounts():
 	default_dir = os.environ.get('CLAUDE_CONFIG_DIR') or _default_claude_dir()
 	out = [('default', default_dir)]
@@ -69,7 +89,7 @@ def list_claude_accounts():
 		for name in order:
 			if isinstance(name, str) and name not in seen:
 				d = os.path.join(root, 'claude', name)
-				if os.path.isdir(d):
+				if os.path.isdir(d) and _claude_provider(name, d) == 'anthropic':
 					seen.add(name)
 					out.append((name, d))
 	except (OSError, ValueError, AttributeError):
@@ -78,7 +98,12 @@ def list_claude_accounts():
 	if os.path.isdir(cdir):
 		for entry in sorted(os.listdir(cdir)):
 			d = os.path.join(cdir, entry)
-			if entry not in seen and not entry.startswith('.') and os.path.isdir(d):
+			if (
+				entry not in seen
+				and not entry.startswith('.')
+				and os.path.isdir(d)
+				and _claude_provider(entry, d) == 'anthropic'
+			):
 				seen.add(entry)
 				out.append((entry, d))
 	return out
@@ -92,6 +117,12 @@ def resolve_dir(account=None):
 	d = os.path.join(accounts_root(), 'claude', account)
 	if not os.path.isdir(d):
 		raise Fail(f'unknown Claude account {account!r}: {d} does not exist', 2)
+	prov = _claude_provider(account, d)
+	if prov != 'anthropic':
+		raise Fail(
+			f'Claude account {account!r} uses provider {prov!r}; run `agent-accounts status claude --account {account}`',
+			2,
+		)
 	return d
 
 
