@@ -193,9 +193,26 @@ def validate_account_name(name: str, *, allow_default: bool = False) -> str:
 	return name
 
 
+def _proot_claude_dir() -> str | None:
+	prefix = os.environ.get('PREFIX')
+	if not prefix:
+		return None
+	p = os.path.join(prefix, 'var', 'lib', 'proot-distro', 'containers', 'ubuntu', 'rootfs', 'root', '.claude')
+	return os.path.abspath(p) if os.path.isdir(p) else None
+
+
 def account_dir(agent: str, name: str) -> str:
 	if name == 'default':
-		return os.path.abspath(os.path.join(home_dir(), DEFAULT_REL[agent]))
+		d = os.path.abspath(os.path.join(home_dir(), DEFAULT_REL[agent]))
+		if (
+			agent == 'claude'
+			and not os.path.isfile(os.path.join(d, '.credentials.json'))
+			and not os.path.isfile(os.path.join(d, '.credentials'))
+		):
+			proot = _proot_claude_dir()
+			if proot:
+				return proot
+		return d
 	return os.path.abspath(os.path.join(accounts_root(), agent, name))
 
 

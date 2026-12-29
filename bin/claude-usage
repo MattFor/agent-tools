@@ -46,8 +46,19 @@ def accounts_root():
 	return os.path.abspath(os.path.join(xdg, 'agent-accounts'))
 
 
+def _default_claude_dir():
+	d = os.path.expanduser('~/.claude')
+	if not os.path.isfile(os.path.join(d, '.credentials.json')) and not os.path.isfile(os.path.join(d, '.credentials')):
+		prefix = os.environ.get('PREFIX')
+		if prefix:
+			p = os.path.join(prefix, 'var', 'lib', 'proot-distro', 'containers', 'ubuntu', 'rootfs', 'root', '.claude')
+			if os.path.isdir(p):
+				return p
+	return d
+
+
 def list_claude_accounts():
-	default_dir = os.environ.get('CLAUDE_CONFIG_DIR') or os.path.expanduser('~/.claude')
+	default_dir = os.environ.get('CLAUDE_CONFIG_DIR') or _default_claude_dir()
 	out = [('default', default_dir)]
 	root = accounts_root()
 	seen = {'default'}
@@ -75,9 +86,9 @@ def list_claude_accounts():
 
 def resolve_dir(account=None):
 	if not account:
-		return os.environ.get('CLAUDE_CONFIG_DIR') or os.path.expanduser('~/.claude')
+		return os.environ.get('CLAUDE_CONFIG_DIR') or _default_claude_dir()
 	if account == 'default':
-		return os.path.expanduser('~/.claude')
+		return _default_claude_dir()
 	d = os.path.join(accounts_root(), 'claude', account)
 	if not os.path.isdir(d):
 		raise Fail(f'unknown Claude account {account!r}: {d} does not exist', 2)
@@ -85,7 +96,7 @@ def resolve_dir(account=None):
 
 
 def token(base=None):
-	base = base or os.environ.get('CLAUDE_CONFIG_DIR') or os.path.expanduser('~/.claude')
+	base = base or os.environ.get('CLAUDE_CONFIG_DIR') or _default_claude_dir()
 	for name in ('.credentials.json', '.credentials'):
 		try:
 			with open(os.path.join(base, name)) as f:

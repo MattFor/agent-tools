@@ -83,8 +83,16 @@ def _extra_roots(agent):
 
 
 def _build_roots():
+	claude_roots = [('default', f'{CLAUDE}/projects')]
+	prefix = os.environ.get('PREFIX')
+	if prefix:
+		proot_claude = os.path.join(
+			prefix, 'var', 'lib', 'proot-distro', 'containers', 'ubuntu', 'rootfs', 'root', '.claude', 'projects'
+		)
+		if os.path.isdir(proot_claude):
+			claude_roots.append(('default', proot_claude))
 	base = {
-		'claude': [('default', f'{CLAUDE}/projects')],
+		'claude': claude_roots,
 		'codex': [('default', f'{CODEX}/sessions')],
 		'copilot': [('default', f'{COPILOT}/session-state')],
 		'antigravity': [('default', ANTIGRAVITY)],
