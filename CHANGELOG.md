@@ -2,8 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- `webshot URL... OUT.png --views LIST` loads each page in each size and theme and joins the pictures into one labelled sheet. `--views all` is desktop and phone, light and dark.
+- `webshot` reports a page that is wider than its view, with the widest element.
+
 ### Changed
 
+- `webshot --full` loads lazy images before it takes the picture.
 - `subst` says after a failed edit that the later commands of the same call still run on the old text.
 - A `seek -o` outline that is cut to names says how to see the line numbers and comments: a larger `-c` or a smaller folder.
 

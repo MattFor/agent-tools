@@ -29,8 +29,9 @@ Use these instead of writing the same heredoc, loop or ssh line again. Each has 
   key BACK | type TEXT | start|stop PKG | install APK… | log PKG [--fatal]`, more in `-h`. Not a hand-typed
   `adb` line. Saves, signing, OBB: skill `android-device`.
 - **Web pages**: `webshot URL out.png [--size WxH] [--full] [--mobile] [--dark] [--wait-for CSS] [--click CSS]`,
-  `webshot URL --eval 'JS'`; always reports status, console errors and page exceptions. `webshot --attach PORT
-  [--match TEXT]` does the same in a running Electron app or browser.
+  `webshot URL --eval 'JS'`; always reports status, console errors, page exceptions and a page wider than its view.
+  Several looks: `webshot URL… sheet.png --views all` (or `1440x900,phone+dark`) makes one labelled picture, not a loop
+  with `montage`. `webshot --attach PORT [--match TEXT]`: a running Electron app or browser.
 - **A clean home**: `tmphome CMD` runs a test or unknown program with a throwaway HOME, XDG folders, GNUPGHOME
   and TMPDIR, without your agents and D-Bus.
 - **Lint and test a repo**: `check [--fix] [--only lint|test]`: one line for each step, with failure tails. Not a

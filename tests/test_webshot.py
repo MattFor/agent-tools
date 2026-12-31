@@ -70,6 +70,41 @@ class Webshot(unittest.TestCase):
 	def run_webshot(*args):
 		return subprocess.run(['node', BIN, *args], check=False, capture_output=True, text=True, timeout=60)
 
+	def test_views_make_one_sheet_and_name_the_faults(self):
+		with open(os.path.join(self.d, 'wide.html'), 'w') as f:
+			f.write(
+				'<!doctype html><meta name="viewport" content="width=device-width">'
+				'<style>body { margin: 0 }</style><table class="t" style="width: 700px"><tr><td>x</table>'
+			)
+		out = os.path.join(self.d, 'sheet.png')
+		r = self.run_webshot(self.url + 'wide.html', out, '--views', '800x600,phone+dark', '--eval', 'innerHeight')
+		self.assertEqual(r.returncode, 0, r.stderr)
+		self.assertIn(
+			f'phone+dark {self.url}wide.html: wide: 700 px in a view of 390 px, widest element: table.t', r.stderr
+		)
+		self.assertNotIn('800x600 ', r.stderr)
+		self.assertIn(f'800x600 {self.url}wide.html: 600\n', r.stdout)
+		self.assertEqual(png_size(out)[0], 720 + 320 + 2 * 12)
+
+	def test_views_fail_with_the_worst_page_and_bad_usage(self):
+		out = os.path.join(self.d, 'half.png')
+		r = self.run_webshot(self.url, self.url + 'none.html', out, '--views', '400x300')
+		self.assertEqual(r.returncode, 1, r.stderr)
+		self.assertIn('none.html: status: 404', r.stderr)
+		self.assertTrue(os.path.exists(out))
+		self.assertEqual(self.run_webshot(self.url, out, '--views', 'big').returncode, 2)
+		self.assertEqual(self.run_webshot(self.url, '--views', 'phone').returncode, 2)
+		self.assertEqual(self.run_webshot(self.url, out, '--views', 'phone', '--dark').returncode, 2)
+
+	def test_full_loads_lazy_images(self):
+		out = os.path.join(self.d, 'lazy.png')
+		self.assertEqual(self.run_webshot(self.url, os.path.join(self.d, 'pic.png'), '--size', '50x70').returncode, 0)
+		with open(os.path.join(self.d, 'lazy.html'), 'w') as f:
+			f.write('<!doctype html><div style="height: 9000px"></div><img loading="lazy" src="pic.png">')
+		seen = 'document.images[0].naturalHeight'
+		r = self.run_webshot(self.url + 'lazy.html', out, '--full', '--eval', seen)
+		self.assertEqual((r.returncode, r.stdout), (0, '70\n'), r.stderr)
+
 	def test_screenshot_and_report(self):
 		out = os.path.join(self.d, 'shot.png')
 		r = self.run_webshot(self.url, out, '--size', '800x600')

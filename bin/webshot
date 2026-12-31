@@ -10,12 +10,16 @@ const { pathToFileURL } = require('node:url');
 const USAGE = `webshot: load a page in headless Chromium; screenshot, eval JS, report errors.
 
 usage: webshot URL [OUT.png] [options]
+       webshot URL... OUT.png --views LIST [options]
        webshot --attach PORT [--match TEXT] [OUT.png] [options]
+  --views LIST      each URL in each view, joined into one labelled picture. A view is WxH or
+                    phone, with +dark for the dark theme: 1440x900,phone+dark
+                    all = 1440x900,1440x900+dark,phone,phone+dark
   --attach PORT     use a page of a running browser or Electron app that was started with
                     --remote-debugging-port=PORT, as it is: nothing is loaded, resized or closed
   --match TEXT      the page whose URL or title holds TEXT (default: the first page)
   --size WxH        viewport (default 1440x900, --mobile 390x844)
-  --full            capture the whole page, not just the viewport
+  --full            capture the whole page, not just the viewport; loads its lazy images first
   --mobile          phone: 390x844 at 3x, mobile user agent, touch
   --dark            prefers-color-scheme: dark
   --wait MS         sleep MS milliseconds
@@ -26,7 +30,8 @@ usage: webshot URL [OUT.png] [options]
   --timeout S       give up after S seconds (default 30)
 
 --wait, --wait-for, --click and --type run in the order given, once the page has loaded.
-Stderr gets the final URL, HTTP status, console errors and uncaught exceptions, one per line.
+Stderr gets the final URL, HTTP status, console errors and uncaught exceptions, one per line, and
+"wide:" when the page is wider than its view. With --views it gets only the faults, each with its view.
 URL may also be a local file or host:port (http:// assumed).
 Browser: $WEBSHOT_BROWSER, else the newest Playwright chrome-headless-shell, else chromium,
 google-chrome or chrome-headless-shell on PATH. It runs in Chromium's sandbox; where that cannot start
@@ -38,6 +43,7 @@ let proc;
 let profile;
 let receive; // takes each DevTools message
 let done = false;
+const kids = new Set(); // one webshot for each view
 let targetId;
 let step = 'starting the browser';
 
@@ -68,6 +74,7 @@ function parseArgs(argv) {
             o.size = /^(\d+)x(\d+)$/.exec(val())?.slice(1).map(Number) ?? usage('--size needs WxH');
         else if (a === '--eval') o.eval = val();
         else if (a === '--timeout') o.timeout = num();
+        else if (a === '--views') o.views = parseViews(val());
         else if (a === '--attach') o.attach = num();
         else if (a === '--match') o.match = val();
         else if (a === '--wait') o.steps.push([a, num()]);
@@ -81,8 +88,19 @@ function parseArgs(argv) {
         if (o.size || o.mobile || o.dark) usage('--size, --mobile and --dark would change the running app');
         o.pos.unshift(null);
     } else if (o.match) usage('--match needs --attach');
-    if (o.pos.length < 1 || o.pos.length > 2) usage('expected URL [OUT.png]');
+    if (o.views) {
+        if (o.attach || o.size || o.mobile || o.dark) usage('--views has the sizes and themes itself');
+        if (o.pos.length < 2 || !/\.png$/i.test(o.pos.at(-1))) usage('--views: expected URL... OUT.png');
+    } else if (o.pos.length < 1 || o.pos.length > 2) usage('expected URL [OUT.png]');
     return o;
+}
+
+function parseViews(list) {
+    return (list === 'all' ? '1440x900,1440x900+dark,phone,phone+dark' : list).split(',').map((name) => {
+        const [, size, dark] =
+            /^(phone|[1-9]\d*x[1-9]\d*)(\+dark)?$/.exec(name) ?? usage(`no view ${name}: WxH or phone, +dark`);
+        return { name, flags: [...(size === 'phone' ? ['--mobile'] : ['--size', size]), ...(dark ? ['--dark'] : [])] };
+    });
 }
 
 function toUrl(s) {
@@ -125,6 +143,9 @@ async function finish(code, msg) {
     report.errors.forEach((e) => say(e.replace(/\n/g, ' ')));
     if (report.saved) say(`saved: ${report.saved}`);
     if (msg) say(`webshot: ${msg}`);
+    await Promise.all(
+        [...kids].map((kid) => new Promise((resolve) => kid.once('exit', resolve) && kid.kill('SIGTERM')))
+    );
     if (proc?.pid && proc.exitCode === null && proc.signalCode === null) {
         const exited = new Promise((resolve) => proc.once('exit', resolve));
         try {
@@ -207,8 +228,83 @@ async function attach(port, match) {
     return (m) => ws.send(m);
 }
 
+// Runs this program again for one picture.
+function again(args) {
+    return new Promise((resolve) => {
+        const kid = spawn(process.execPath, [__filename, ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
+        kids.add(kid);
+        const out = { stdout: '', stderr: '' };
+        for (const name of ['stdout', 'stderr']) kid[name].setEncoding('utf8').on('data', (d) => (out[name] += d));
+        kid.on('close', (code) => {
+            kids.delete(kid);
+            resolve({ ...out, code: code ?? 3 });
+        });
+    });
+}
+
+const STRIP = 1400; // a longer view goes on in the next column
+const GAP = 12;
+const SHEET = 2000;
+
+// Each URL in each view, four at a time, then one page that shows all the pictures.
+async function sheet(o) {
+    const out = o.pos.pop();
+    profile = fs.mkdtempSync(path.join(os.tmpdir(), 'webshot-'));
+    const rest = [...o.steps.flat().map(String), '--timeout', String(o.timeout)];
+    if (o.full) rest.push('--full');
+    if (o.eval !== undefined) rest.push('--eval', o.eval);
+    // By view, so that pictures of one width stand together
+    const jobs = o.views.flatMap((view) => o.pos.map((url) => ({ url, view })));
+    const queue = [...jobs.entries()];
+    let worst = 0;
+    const worker = async () => {
+        for (let next; (next = queue.shift());) {
+            const [i, job] = next;
+            job.png = path.join(profile, `${i}.png`);
+            const r = await again([job.url, job.png, ...job.view.flags, ...rest]);
+            job.label = `${job.view.name} ${job.url}`;
+            job.lines = r.stderr.split('\n').filter((l) => l && !/^(url|saved): |^status: 2/.test(l));
+            if (r.stdout) process.stdout.write(`${visible(job.label)}: ${r.stdout}`);
+            job.lines.forEach((l) => say(`${job.label}: ${l}`));
+            worst = Math.max(worst, r.code);
+        }
+    };
+    await Promise.all(Array.from({ length: 4 }, worker));
+    const figures = [];
+    let [x, width] = [0, 0];
+    for (const { png, label } of jobs.filter((j) => fs.existsSync(j.png))) {
+        const head = fs.readFileSync(png).subarray(16, 24);
+        const [w, h] = [head.readUInt32BE(0), head.readUInt32BE(4)];
+        const phone = label.startsWith('phone');
+        const shown = phone ? 320 : Math.min(720, w);
+        const tall = Math.round((h * shown) / w);
+        for (let y = 0; y < tall; y += STRIP) {
+            if (x + shown + GAP > SHEET) x = 0;
+            x += shown + GAP;
+            width = Math.max(width, x);
+            const text = `${label}${y ? ` from ${Math.round((y * w) / shown / (phone ? 3 : 1))} px` : ''}`;
+            figures.push(
+                `<figure style="width:${shown}px"><p>${text.replace(/[&<]/g, (c) => `&#${c.charCodeAt(0)};`)}</p>` +
+                    `<div style="height:${Math.min(STRIP, tall - y)}px;background:url(${path.basename(png)}) 0 -${y}px/${shown}px auto"></div></figure>`
+            );
+        }
+    }
+    if (!figures.length) return finish(worst || 3, 'no view gave a picture');
+    const page = path.join(profile, 'sheet.html');
+    fs.writeFileSync(
+        page,
+        `<!doctype html><meta charset="utf-8"><style>body{margin:0;background:#777;display:flex;flex-wrap:wrap;align-items:start}` +
+            `figure{margin:0 ${GAP}px ${GAP}px 0}p{margin:0;padding:3px;font:13px/16px sans-serif;height:16px;overflow:hidden;white-space:nowrap;background:#ffd}</style>${figures.join('')}`
+    );
+    const r = await again([page, path.resolve(out), '--size', `${width}x100`, '--full']);
+    if (r.code) return finish(3, `joining the views: ${r.stderr.trim()}`);
+    report.saved = `${out} (${/\((\d+x\d+)\)\s*$/.exec(r.stderr)?.[1]}, ${jobs.length} views)`;
+    return finish(worst);
+}
+
 async function main() {
     const o = parseArgs(process.argv.slice(2));
+    if (o.views) return sheet(o);
     setTimeout(() => finish(3, `timed out after ${o.timeout}s while ${step}`), o.timeout * 1000);
     let write;
     if (o.attach) write = await attach(o.attach, o.match);
@@ -272,8 +368,8 @@ async function main() {
         'Page.frameStoppedLoading': mainFrame(() => (loading = false))
     });
     await Promise.all(['Page', 'Runtime', 'Log', 'Network'].map((d) => send(`${d}.enable`)));
+    const [width, height] = o.size ?? (o.mobile ? [390, 844] : [1440, 900]);
     if (!o.attach) {
-        const [width, height] = o.size ?? (o.mobile ? [390, 844] : [1440, 900]);
         await send('Emulation.setDeviceMetricsOverride', {
             width,
             height,
@@ -315,6 +411,20 @@ async function main() {
             if (!e) throw new Error('no element matches ' + ${JSON.stringify(JSON.stringify(css))});
             ${body}
         })()`);
+    if (o.full && !o.attach) {
+        step = 'loading the lazy images';
+        // Five seconds at most: one dead image must not cost the picture.
+        await evaluate(`await (() => {
+            const lazy = [...document.querySelectorAll('img[loading=lazy]')];
+            const ready = Promise.all(lazy.map((image) => new Promise((resolve) => {
+                if (image.naturalWidth) resolve();
+                image.addEventListener('load', resolve);
+                image.addEventListener('error', resolve);
+                image.loading = 'eager';
+            })));
+            return Promise.race([ready, new Promise((resolve) => setTimeout(resolve, 5000))]).then(() => {});
+        })()`);
+    }
     for (const [flag, arg, text] of o.steps) {
         step = `${flag} ${arg}`;
         if (flag === '--wait') await sleep(arg);
@@ -344,6 +454,19 @@ async function main() {
         process.stdout.write(
             `${json.replace(/[\x7f-\x9f]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`)}\n`
         );
+    }
+    if (!o.attach) {
+        step = 'measuring the page';
+        const wide = await evaluate(`(() => {
+            const wide = document.documentElement?.scrollWidth ?? 0;
+            if (wide <= ${width}) return '';
+            let most = document.body;
+            for (const e of document.body.querySelectorAll('*'))
+                if (e.getBoundingClientRect().right > most.getBoundingClientRect().right) most = e;
+            const name = most.localName + (most.id && '#' + most.id) + [...most.classList].map((c) => '.' + c).join('');
+            return wide + ' px in a view of ${width} px, widest element: ' + name;
+        })()`);
+        if (wide.value) report.errors.push(`wide: ${wide.value}`);
     }
     if (o.pos[1]) {
         step = 'taking the screenshot';
