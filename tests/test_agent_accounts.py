@@ -1,3 +1,4 @@
+import base64
 import http.server
 import json
 import os
@@ -96,7 +97,7 @@ class AgentAccounts(unittest.TestCase):
 			e.update(extra)
 		return e
 
-	def run_cli(self, *args, extra_env=None, input_text=None):
+	def run_cli(self, *args, extra_env=None, input_text=''):
 		return subprocess.run(
 			[sys.executable, BIN, *args],
 			input=input_text,
@@ -106,9 +107,14 @@ class AgentAccounts(unittest.TestCase):
 			check=False,
 		)
 
-	def set_claude_token(self, name, tok):
+	def set_claude_token(self, name, tok, *, refresh=None, expires_at=None):
 		d = os.path.join(self.home, '.claude') if name == 'default' else os.path.join(self.accts, 'claude', name)
-		write_json(os.path.join(d, '.credentials.json'), {'claudeAiOauth': {'accessToken': tok}})
+		oauth = {'accessToken': tok}
+		if refresh is not None:
+			oauth['refreshToken'] = refresh
+		if expires_at is not None:
+			oauth['expiresAt'] = expires_at
+		write_json(os.path.join(d, '.credentials.json'), {'claudeAiOauth': oauth})
 
 	def test_single_account_fast_path_no_network(self):
 		self.set_claude_token('default', 'tok1')
@@ -343,6 +349,175 @@ class AgentAccounts(unittest.TestCase):
 		data = json.loads(r.stdout)
 		self.assertEqual(data['account'], 'work')
 		self.assertTrue(data['session_owner'])
+
+	def test_claude_sync_links_project_memory_and_proot_claude_json(self):
+		mem = os.path.join(self.home, '.claude', 'projects', '-home-demo', 'memory')
+		tmp_mem = os.path.join(self.home, '.claude', 'projects', '-tmp-scratch', 'memory')
+		os.makedirs(mem, exist_ok=True)
+		os.makedirs(tmp_mem, exist_ok=True)
+		with open(os.path.join(mem, 'MEMORY.md'), 'w', encoding='utf-8') as f:
+			f.write('# mem\n')
+
+		r = self.run_cli('add', 'claude', 'alt')
+		self.assertEqual(r.returncode, 0, r.stderr)
+		dst_mem = os.path.join(self.accts, 'claude', 'alt', 'projects', '-home-demo', 'memory')
+		self.assertTrue(os.path.islink(dst_mem))
+		self.assertEqual(os.path.realpath(dst_mem), os.path.realpath(mem))
+		self.assertFalse(os.path.exists(os.path.join(self.accts, 'claude', 'alt', 'projects', '-tmp-scratch')))
+
+		# Termux phone layout: default Claude lives inside proot rootfs, not Termux HOME.
+		prefix = os.path.join(self.tmp, 'termux-usr')
+		proot_root = os.path.join(prefix, 'var', 'lib', 'proot-distro', 'containers', 'ubuntu', 'rootfs', 'root')
+		proot_claude = os.path.join(proot_root, '.claude')
+		os.makedirs(os.path.join(proot_claude, 'projects', '-home-demo', 'memory'), exist_ok=True)
+		with open(os.path.join(proot_claude, 'CLAUDE.md'), 'w', encoding='utf-8') as f:
+			f.write('# proot rules\n')
+		write_json(
+			os.path.join(proot_root, '.claude.json'),
+			{'hasCompletedOnboarding': True, 'theme': 'dark', 'oauthAccount': {'emailAddress': 'drop@example.com'}},
+		)
+		phone_home = os.path.join(self.tmp, 'phone-home')
+		phone_accts = os.path.join(phone_home, '.config', 'agent-accounts')
+		os.makedirs(phone_home, exist_ok=True)
+		r = self.run_cli(
+			'add',
+			'claude',
+			'alt',
+			extra_env={
+				'HOME': phone_home,
+				'PREFIX': prefix,
+				'AGENT_ACCOUNTS_DIR': phone_accts,
+			},
+		)
+		self.assertEqual(r.returncode, 0, r.stderr)
+		dst = os.path.join(phone_accts, 'claude', 'alt')
+		self.assertEqual(
+			os.path.realpath(os.path.join(dst, 'CLAUDE.md')), os.path.realpath(os.path.join(proot_claude, 'CLAUDE.md'))
+		)
+		self.assertTrue(os.path.islink(os.path.join(dst, 'projects', '-home-demo', 'memory')))
+		with open(os.path.join(dst, '.claude.json'), encoding='utf-8') as f:
+			cj = json.load(f)
+		self.assertEqual(cj.get('theme'), 'dark')
+		self.assertTrue(cj.get('hasCompletedOnboarding'))
+		self.assertNotIn('oauthAccount', cj)
+
+	def test_claude_expired_access_token_with_refresh_still_selected_and_reprobes_on_refresh(self):
+		self.run_cli('add', 'claude', 'alt')
+		self.set_claude_token('default', 'tok1')
+		past_ms = int((time.time() - 3600) * 1000)
+		self.set_claude_token('alt', 'old-tok', refresh='ref-tok', expires_at=past_ms)
+		self.replies['Bearer tok1'] = (
+			200,
+			{},
+			{
+				'limits': [{'group': 'weekly', 'percent': 100, 'resets_at': IN_2H}],
+				'spend': {'enabled': False, 'disabled_reason': 'out_of_credits'},
+			},
+		)
+		self.replies['Bearer old-tok'] = (401, {}, {'error': 'expired'})
+		self.replies['Bearer fresh-tok'] = (200, {}, {'limits': [{'group': 'session', 'percent': 12}]})
+
+		r = self.run_cli('env', 'claude', '--auto', '--json')
+		self.assertEqual(r.returncode, 0, r.stderr)
+		data = json.loads(r.stdout)
+		self.assertEqual(data['account'], 'alt')
+		self.assertEqual(data['switched_from'], 'default')
+		# Expired accessToken with refreshToken must not send a doomed 401 request.
+		self.assertNotIn(('/claude', 'Bearer old-tok'), self.hits)
+
+		# Simulate Claude refreshing .credentials.json on launch (new token + bumped mtime).
+		future_ms = int((time.time() + 28800) * 1000)
+		self.set_claude_token('alt', 'fresh-tok', refresh='ref-tok-2', expires_at=future_ms)
+		alt_cred = os.path.join(self.accts, 'claude', 'alt', '.credentials.json')
+		now = time.time() + 5
+		os.utime(alt_cred, (now, now))
+
+		st = json.loads(self.run_cli('status', 'claude', '--account', 'alt', '--json').stdout)[0]
+		self.assertTrue(st['logged_in'])
+		self.assertIsNone(st['error'])
+		self.assertEqual(st['windows'][0]['used_pct'], 12.0)
+
+	def test_claude_401_without_refresh_caches_ttl_and_recovers_on_relogin(self):
+		self.run_cli('add', 'claude', 'alt')
+		self.set_claude_token('default', 'tok1')
+		self.set_claude_token('alt', 'dead-tok')
+		self.replies['Bearer tok1'] = (
+			200,
+			{},
+			{
+				'limits': [{'group': 'weekly', 'percent': 100, 'resets_at': IN_2H}],
+				'spend': {'enabled': False},
+			},
+		)
+		self.replies['Bearer dead-tok'] = (401, {}, {})
+		self.replies['Bearer new-tok'] = (200, {}, {'limits': [{'group': 'session', 'percent': 5}]})
+
+		r1 = self.run_cli('env', 'claude', '--auto', '--json')
+		self.assertEqual(json.loads(r1.stdout)['account'], 'default')
+		dead_hits_1 = sum(1 for h in self.hits if h == ('/claude', 'Bearer dead-tok'))
+		self.assertEqual(dead_hits_1, 1)
+
+		# Second call within TTL must NOT hammer the API again.
+		r2 = self.run_cli('env', 'claude', '--auto', '--json')
+		self.assertEqual(json.loads(r2.stdout)['account'], 'default')
+		dead_hits_2 = sum(1 for h in self.hits if h == ('/claude', 'Bearer dead-tok'))
+		self.assertEqual(dead_hits_2, 1)
+
+		# Re-login writes new credentials (bumped mtime) -> immediately re-probes and selects alt.
+		self.set_claude_token('alt', 'new-tok')
+		alt_cred = os.path.join(self.accts, 'claude', 'alt', '.credentials.json')
+		later = time.time() + 5
+		os.utime(alt_cred, (later, later))
+		r3 = self.run_cli('env', 'claude', '--auto', '--json')
+		self.assertEqual(json.loads(r3.stdout)['account'], 'alt')
+
+	def test_claude_expired_access_token_preserves_unreset_exhaustion(self):
+		self.run_cli('add', 'claude', 'alt')
+		self.set_claude_token('default', 'tok1')
+		self.set_claude_token('alt', 'tok2', refresh='ref2', expires_at=int((time.time() + 3600) * 1000))
+		self.replies['Bearer tok1'] = (
+			200,
+			{},
+			{'limits': [{'group': 'weekly', 'percent': 100, 'resets_at': IN_2H}], 'spend': {'enabled': False}},
+		)
+		self.replies['Bearer tok2'] = (
+			200,
+			{},
+			{'limits': [{'group': 'weekly', 'percent': 100, 'resets_at': IN_1H}], 'spend': {'enabled': False}},
+		)
+		# Prime cache with alt exhausted until IN_1H.
+		self.run_cli('status', 'claude', '--refresh')
+		# Expire alt's accessToken while weekly reset is still in the future.
+		self.set_claude_token('alt', 'tok2-old', refresh='ref2', expires_at=int((time.time() - 60) * 1000))
+		st = json.loads(self.run_cli('status', 'claude', '--account', 'alt', '--refresh', '--json').stdout)[0]
+		self.assertTrue(st['logged_in'])
+		self.assertTrue(st['exhausted'])
+
+	def test_codex_expired_jwt_with_refresh_still_selected(self):
+		os.makedirs(os.path.join(self.home, '.codex'), exist_ok=True)
+		self.run_cli('add', 'codex', 'c2')
+		write_json(
+			os.path.join(self.home, '.codex', 'auth.json'), {'tokens': {'access_token': 'ct1', 'account_id': 'a1'}}
+		)
+		hdr = base64.urlsafe_b64encode(b'{"alg":"none"}').decode().rstrip('=')
+		pay = base64.urlsafe_b64encode(json.dumps({'exp': int(time.time() - 600)}).encode()).decode().rstrip('=')
+		expired_jwt = f'{hdr}.{pay}.sig'
+		write_json(
+			os.path.join(self.accts, 'codex', 'c2', 'auth.json'),
+			{'tokens': {'access_token': expired_jwt, 'refresh_token': 'rt2', 'account_id': 'a2'}},
+		)
+		self.replies['Bearer ct1'] = (
+			200,
+			{},
+			{
+				'rate_limit': {'limit_reached': True, 'primary_window': {'used_percent': 100}},
+				'credits': {'has_credits': False},
+			},
+		)
+		r = self.run_cli('env', 'codex', '--auto', '--json', '--refresh')
+		self.assertEqual(r.returncode, 0, r.stderr)
+		self.assertEqual(json.loads(r.stdout)['account'], 'c2')
+		self.assertNotIn(('/codex', f'Bearer {expired_jwt}'), self.hits)
 
 
 if __name__ == '__main__':

@@ -28,6 +28,7 @@ completely out of quota with no remaining usage credits.
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import fcntl
 import glob
@@ -199,6 +200,15 @@ def _proot_claude_dir() -> str | None:
 		return None
 	p = os.path.join(prefix, 'var', 'lib', 'proot-distro', 'containers', 'ubuntu', 'rootfs', 'root', '.claude')
 	return os.path.abspath(p) if os.path.isdir(p) else None
+
+
+def _proot_host_path(path: str) -> str | None:
+	# Inside Termux proot (/root/...), prefer the host-visible rootfs path so links work in both worlds.
+	if not path.startswith('/root/'):
+		return None
+	rootfs = '/data/data/com.termux/files/usr/var/lib/proot-distro/containers/ubuntu/rootfs'
+	cand = os.path.abspath(rootfs + path)
+	return cand if os.path.exists(cand) else None
 
 
 def account_dir(agent: str, name: str) -> str:
@@ -589,6 +599,83 @@ def has_local_login(agent: str, acct: dict[str, Any]) -> bool:
 				return True
 		return acct['is_default'] and shutil.which('vibe') is not None
 	return False
+
+
+def cred_mtime(agent: str, acct: dict[str, Any]) -> float:
+	d = acct['dir']
+	paths: list[str] = []
+	if agent == 'claude':
+		paths = [os.path.join(d, fn) for fn in ('.credentials.json', '.credentials', '.api-key')]
+	elif agent == 'codex':
+		paths = [os.path.join(d, 'auth.json')]
+	elif agent == 'copilot':
+		gh_hosts = (
+			os.path.join(xdg_config_home(), 'gh', 'hosts.yml')
+			if acct['is_default']
+			else os.path.join(d, 'gh', 'hosts.yml')
+		)
+		paths = [os.path.join(d, 'config.json'), gh_hosts]
+	elif agent == 'cursor':
+		paths = [os.path.join(d, fn) for fn in ('auth.json', 'auth-xai-subscription-token.json')]
+	elif agent == 'agy':
+		app_dir = os.path.join(d, 'antigravity-cli')
+		paths = [
+			os.path.join(app_dir, 'antigravity-oauth-token'),
+			os.path.join(app_dir, 'antigravity-oauth-token-unified'),
+			os.path.join(app_dir, 'oauth_creds.json'),
+			os.path.join(app_dir, 'gemini-credentials.json'),
+			os.path.join(app_dir, 'credentials.toml'),
+			os.path.join(d, 'oauth_creds.json'),
+			os.path.join(d, 'gemini-credentials.json'),
+		]
+	elif agent == 'vibe':
+		paths = [
+			os.path.join(d, fn) for fn in ('oidc_tokens.json', 'oidc_tokens.sealed.json', 'whoami_cache.json', '.env')
+		]
+	latest = 0.0
+	for p in paths:
+		with contextlib.suppress(OSError):
+			mt = os.path.getmtime(p)
+			if mt > latest:
+				latest = mt
+	return latest
+
+
+def _claude_oauth_info(acct: dict[str, Any]) -> tuple[str | None, bool, float | None]:
+	tok_env = (acct.get('extra_env') or {}).get('CLAUDE_CODE_OAUTH_TOKEN')
+	if isinstance(tok_env, str) and tok_env:
+		return tok_env, False, None
+	for fn in ('.credentials.json', '.credentials'):
+		j = read_json(os.path.join(acct['dir'], fn), None)
+		if not isinstance(j, dict):
+			continue
+		oauth = _as_dict(j.get('claudeAiOauth'))
+		tok = oauth.get('accessToken')
+		if isinstance(tok, str) and tok:
+			ref = oauth.get('refreshToken')
+			has_refresh = isinstance(ref, str) and bool(ref)
+			raw_exp = oauth.get('expiresAt')
+			exp: float | None = None
+			if isinstance(raw_exp, (int, float)) and raw_exp > 0:
+				exp = float(raw_exp) / 1000.0 if raw_exp > 1e12 else float(raw_exp)
+			elif isinstance(raw_exp, str):
+				exp = parse_iso_epoch(raw_exp)
+			return tok, has_refresh, exp
+	return None, False, None
+
+
+def _jwt_exp(token: str) -> float | None:
+	parts = token.split('.')
+	if len(parts) != 3:
+		return None
+	with contextlib.suppress(ValueError, TypeError, UnicodeDecodeError):
+		pad = '=' * (-len(parts[1]) % 4)
+		payload = json.loads(base64.urlsafe_b64decode(parts[1] + pad).decode('utf-8'))
+		if isinstance(payload, dict):
+			exp = payload.get('exp')
+			if isinstance(exp, (int, float)) and exp > 0:
+				return float(exp)
+	return None
 
 
 def parse_iso_epoch(text: Any) -> float | None:
@@ -1187,17 +1274,11 @@ def probe_live(agent: str, acct: dict[str, Any], *, model: str | None = None) ->
 				'error': None,
 				'checked_at': now,
 			}
-		token = (acct.get('extra_env') or {}).get('CLAUDE_CODE_OAUTH_TOKEN')
-		if not token:
-			for fn in ('.credentials.json', '.credentials'):
-				j = read_json(os.path.join(acct['dir'], fn), None)
-				if isinstance(j, dict):
-					t = (j.get('claudeAiOauth') or {}).get('accessToken')
-					if isinstance(t, str) and t:
-						token = t
-						break
+		token, has_refresh, expires_at = _claude_oauth_info(acct)
 		if not token:
 			return {'logged_in': False, 'exhausted': False, 'error': 'not signed in', 'checked_at': now}
+		if has_refresh and expires_at is not None and expires_at <= now:
+			return {'logged_in': True, 'error': 'token refreshes on launch', 'checked_at': now}
 		try:
 			url = safe_url('https://api.anthropic.com/api/oauth/usage', 'CLAUDE_USAGE_URL')
 		except ValueError as e:
@@ -1211,6 +1292,8 @@ def probe_live(agent: str, acct: dict[str, Any], *, model: str | None = None) ->
 			res['retry_after'] = 0
 			return res
 		if code == 401:
+			if has_refresh:
+				return {'logged_in': True, 'error': 'token refreshes on launch', 'checked_at': now}
 			return {'logged_in': False, 'exhausted': False, 'error': 'login expired', 'checked_at': now}
 		if code == 429:
 			wait = retry_after_secs(hdrs)
@@ -1229,6 +1312,7 @@ def probe_live(agent: str, acct: dict[str, Any], *, model: str | None = None) ->
 			return {'logged_in': False, 'exhausted': False, 'error': 'not signed in', 'checked_at': now}
 		tokens = _as_dict(auth.get('tokens'))
 		tok = tokens.get('access_token')
+		has_refresh = isinstance(tokens.get('refresh_token'), str) and bool(tokens.get('refresh_token'))
 		if not tok:
 			if auth.get('OPENAI_API_KEY'):
 				return {
@@ -1242,6 +1326,9 @@ def probe_live(agent: str, acct: dict[str, Any], *, model: str | None = None) ->
 					'error': None,
 				}
 			return {'logged_in': False, 'exhausted': False, 'error': 'not signed in', 'checked_at': now}
+		exp = _jwt_exp(tok) if isinstance(tok, str) else None
+		if has_refresh and exp is not None and exp <= now:
+			return {'logged_in': True, 'error': 'token refreshes on launch', 'checked_at': now}
 		try:
 			url = safe_url('https://chatgpt.com/backend-api/wham/usage', 'CODEX_USAGE_URL')
 		except ValueError as e:
@@ -1256,6 +1343,8 @@ def probe_live(agent: str, acct: dict[str, Any], *, model: str | None = None) ->
 			res['retry_after'] = 0
 			return res
 		if code == 401:
+			if has_refresh:
+				return {'logged_in': True, 'error': 'token refreshes on launch', 'checked_at': now}
 			return {'logged_in': False, 'exhausted': False, 'error': 'login expired', 'checked_at': now}
 		if code == 429:
 			wait = retry_after_secs(rhdrs)
@@ -1400,7 +1489,20 @@ def probe_account(
 	reset_passed = isinstance(min_reset, (int, float)) and min_reset > 0 and now >= min_reset
 
 	local_logged = has_local_login(agent, acct)
-	login_changed = cached.get('logged_in') is not None and bool(cached.get('logged_in')) != local_logged
+	cur_mtime = cred_mtime(agent, acct)
+	cached_mtime = cached.get('cred_mtime')
+	cred_updated = cur_mtime > 0.0 and (
+		not isinstance(cached_mtime, (int, float)) or abs(float(cached_mtime) - cur_mtime) > 1e-3
+	)
+	login_changed = (
+		(bool(cached.get('logged_in')) and not local_logged)
+		or (
+			local_logged
+			and cached.get('logged_in') is False
+			and (cached.get('error') == 'not signed in' or cred_updated)
+		)
+		or (local_logged and bool(cached.get('error')) and cred_updated and retry_after <= now)
+	)
 
 	if not refresh and not login_changed:
 		if retry_after > now:
@@ -1424,15 +1526,16 @@ def probe_account(
 				out.update(re_eval)
 				return out
 			out = dict(cached)
-			out.setdefault('logged_in', has_local_login(agent, acct))
+			out.setdefault('logged_in', local_logged)
 			out.setdefault('exhausted', False)
 			return out
 
 	live = probe_live(agent, acct, model=model)
 	# Preserve prior exhaustion info only if a 429 prevented refresh and reset time has not passed.
 	if live.get('rate_limited'):
-		patch = {
+		patch: dict[str, Any] = {
 			'checked_at': live['checked_at'],
+			'cred_mtime': cur_mtime,
 			'retry_after': live['retry_after'],
 			'error': live['error'],
 			'logged_in': True,
@@ -1444,18 +1547,25 @@ def probe_account(
 		return merged
 
 	if live.get('error') and 'exhausted' not in live:
-		# Network/transient failure: never mark a healthy account exhausted.
+		# Network/transient failure or stale access token: never mark a healthy account exhausted.
 		patch = {
 			'checked_at': live['checked_at'],
+			'cred_mtime': cur_mtime,
 			'error': live['error'],
-			'logged_in': live.get('logged_in', has_local_login(agent, acct)),
+			'logged_in': live.get('logged_in', local_logged),
 			'exhausted': False if reset_passed else bool(cached.get('exhausted', False)),
 		}
+		if reset_passed:
+			patch['windows'] = []
+			patch['blocked'] = False
+			patch['max_used_pct'] = None
+			patch['min_reset_at'] = None
 		return update_state_entry(agent, acct['name'], patch)
 
 	if manual_until > 0 and manual_until <= now:
 		live['manual_exhausted_until'] = 0
 		live['manual_reason'] = None
+	live['cred_mtime'] = cur_mtime
 	return update_state_entry(agent, acct['name'], live)
 
 
@@ -1563,8 +1673,9 @@ def fmt_quota_summary(st: dict[str, Any]) -> str:
 		rs = fmt_reset(st.get('min_reset_at'))
 		tag = f'EMPTY ({rs})' if rs else 'EMPTY'
 		parts.append(tag)
-	elif st.get('error') and not parts:
-		parts.append(str(st['error']))
+	elif st.get('error'):
+		err = str(st['error'])
+		parts.append(f'({err})' if parts else err)
 	return ', '.join(parts) or 'ready'
 
 
@@ -1790,8 +1901,9 @@ def ensure_toml_kv(path: str, table: str | None, key: str, value_toml: str) -> N
 		f.write('\n'.join(lines) + '\n')
 
 
-def sync_claude_json(dst_dir: str, *, provider: str = '') -> None:
-	src_path = os.path.join(home_dir(), '.claude.json')
+def sync_claude_json(dst_dir: str, *, provider: str = '', src_dir: str | None = None) -> None:
+	base_home = os.path.dirname(src_dir) if src_dir else home_dir()
+	src_path = os.path.join(base_home, '.claude.json')
 	dst_path = os.path.join(dst_dir, '.claude.json')
 	src = read_json(src_path, {})
 	dst = read_json(dst_path, {})
@@ -1852,6 +1964,7 @@ def sync_account_dir(agent: str, name: str) -> str:
 		os.chmod(dst, 0o700)
 
 	if agent == 'claude':
+		link_src = _proot_host_path(src) or src
 		roster = load_roster()
 		ag_cfg = _as_dict(roster['agents'].get('claude'))
 		acct_meta = _as_dict(_as_dict(ag_cfg.get('accounts')).get(name))
@@ -1873,11 +1986,23 @@ def sync_account_dir(agent: str, name: str) -> str:
 			'.ponytail-active',
 			'ponytail-modes',
 		):
-			ensure_symlink(os.path.join(src, fn), os.path.join(dst, fn))
-		sync_dir_symlinks(os.path.join(src, 'skills'), os.path.join(dst, 'skills'))
-		sync_dir_symlinks(os.path.join(src, 'agents'), os.path.join(dst, 'agents'))
-		os.makedirs(os.path.join(dst, 'projects'), exist_ok=True)
-		sync_claude_json(dst, provider=provider)
+			ensure_symlink(os.path.join(link_src, fn), os.path.join(dst, fn))
+		sync_dir_symlinks(os.path.join(link_src, 'skills'), os.path.join(dst, 'skills'))
+		sync_dir_symlinks(os.path.join(link_src, 'agents'), os.path.join(dst, 'agents'))
+		dst_projects = os.path.join(dst, 'projects')
+		os.makedirs(dst_projects, exist_ok=True)
+		src_projects = os.path.join(link_src, 'projects')
+		if os.path.isdir(src_projects):
+			for proj in os.listdir(src_projects):
+				if proj == '-tmp' or proj.startswith(('-tmp-', '.')):
+					continue
+				mem_src = os.path.join(src_projects, proj, 'memory')
+				if not os.path.isdir(mem_src):
+					continue
+				mem_target = os.path.realpath(mem_src)
+				mem_target = _proot_host_path(mem_target) or mem_target
+				ensure_symlink(mem_target, os.path.join(dst_projects, proj, 'memory'))
+		sync_claude_json(dst, provider=provider, src_dir=src)
 	elif agent == 'codex':
 		for fn in ('AGENTS.md', 'hooks.json', 'plugins'):
 			ensure_symlink(os.path.join(src, fn), os.path.join(dst, fn))
@@ -1984,7 +2109,15 @@ def cmd_ls(a: argparse.Namespace) -> int:
 		for acct in list_accounts(ag):
 			st = get_state_entry(ag, acct['name'])
 			logged = has_local_login(ag, acct)
-			use_st = st if (st and bool(st.get('logged_in', logged)) == logged) else {}
+			cur_mtime = cred_mtime(ag, acct)
+			cached_mtime = st.get('cred_mtime') if st else None
+			cred_updated = cur_mtime > 0.0 and (
+				not isinstance(cached_mtime, (int, float)) or abs(float(cached_mtime) - cur_mtime) > 1e-3
+			)
+			if not logged or not st or st.get('error') == 'not signed in' or (st.get('error') and cred_updated):
+				use_st: dict[str, Any] = {}
+			else:
+				use_st = st
 			rows.append(
 				{
 					**acct,
