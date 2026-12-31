@@ -3,7 +3,7 @@
 [![CI](https://github.com/MattFor/agent-tools/actions/workflows/ci.yml/badge.svg)](https://github.com/MattFor/agent-tools/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Shortcut CLIs for coding agents, built from what agents kept re-writing in 110,000 real tool calls.
+Shortcut CLIs for coding agents, built from what agents kept re-writing in 420,000 real tool calls.
 
 ![Four terminals: check, waitfor and webshot test a small service, subst shows and applies an edit, jshape prints the structure of a JSON file, and transcript and reclaim search old sessions and disk space](docs/images/showcase.png)
 
