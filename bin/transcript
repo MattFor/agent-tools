@@ -29,25 +29,6 @@ import sys
 from datetime import datetime, timedelta, timezone, UTC
 
 HOME = os.path.expanduser('~')
-CLAUDE = os.environ.get('CLAUDE_CONFIG_DIR') or f'{HOME}/.claude'
-CODEX = os.environ.get('CODEX_HOME') or f'{HOME}/.codex'
-COPILOT = os.environ.get('COPILOT_HOME') or f'{HOME}/.copilot'
-ANTIGRAVITY = (
-	f'{os.environ["ANTIGRAVITY_APP_DATA_DIR"]}/brain'
-	if os.environ.get('ANTIGRAVITY_APP_DATA_DIR')
-	else (
-		f'{os.environ["ANTIGRAVITY_GEMINI_DIR"]}/antigravity-cli/brain'
-		if os.environ.get('ANTIGRAVITY_GEMINI_DIR')
-		else f'{HOME}/.gemini/antigravity-cli/brain'
-	)
-)
-CURSOR = f'{HOME}/.cursor/projects'
-GROK = (
-	f'{os.environ["GROK_HOME"]}/agent-host/projects'
-	if os.environ.get('GROK_HOME')
-	else f'{HOME}/.grok/agent-host/projects'
-)  # the unified CLI (agent-host) writes here since 2026-12-01
-VIBE = os.environ.get('VIBE_HOME') or f'{HOME}/.vibe'
 
 
 def _accounts_root():
@@ -56,6 +37,25 @@ def _accounts_root():
 		return os.path.abspath(os.path.expanduser(raw))
 	xdg = os.environ.get('XDG_CONFIG_HOME') or f'{HOME}/.config'
 	return os.path.abspath(f'{xdg}/agent-accounts')
+
+
+def _default_home(var):
+	"""The folder in $VAR, or '' when an extra account set it: that one is not the default account's."""
+	d = os.environ.get(var) or ''
+	return '' if os.path.realpath(d).startswith(os.path.realpath(_accounts_root()) + os.sep) else d
+
+
+CLAUDE = _default_home('CLAUDE_CONFIG_DIR') or f'{HOME}/.claude'
+CODEX = _default_home('CODEX_HOME') or f'{HOME}/.codex'
+COPILOT = _default_home('COPILOT_HOME') or f'{HOME}/.copilot'
+if _agy := _default_home('ANTIGRAVITY_APP_DATA_DIR'):
+	ANTIGRAVITY = f'{_agy}/brain'
+else:
+	ANTIGRAVITY = f'{_default_home("ANTIGRAVITY_GEMINI_DIR") or f"{HOME}/.gemini"}/antigravity-cli/brain'
+CURSOR = f'{HOME}/.cursor/projects'
+# the unified CLI (agent-host) writes here since 2026-12-01
+GROK = f'{_default_home("GROK_HOME") or f"{HOME}/.grok"}/agent-host/projects'
+VIBE = _default_home('VIBE_HOME') or f'{HOME}/.vibe'
 
 
 def _extra_roots(agent):

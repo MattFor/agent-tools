@@ -339,6 +339,18 @@ class Transcript(unittest.TestCase):
 			[sys.executable, BIN, 'show', 'eeeeeeee'], capture_output=True, text=True, env=env, check=False
 		)
 		self.assertIn('second account work', r_show.stdout)
+		# From a session on the extra account, the default account is still ~/.claude.
+		os.makedirs(f'{self.d}/home', exist_ok=True)
+		os.symlink(f'{self.d}/claude', f'{self.d}/home/.claude')
+		r_in = subprocess.run(
+			[sys.executable, BIN, 'sessions', '-a', 'claude'],
+			capture_output=True,
+			text=True,
+			env={**env, 'CLAUDE_CONFIG_DIR': f'{accts}/claude/work'},
+			check=False,
+		)
+		self.assertIn('deploy the site', r_in.stdout)
+		self.assertIn('second account work', r_in.stdout)
 
 
 class ControlCharacters(unittest.TestCase):

@@ -78,9 +78,14 @@ def _claude_provider(name, base):
 
 
 def list_claude_accounts():
-	default_dir = os.environ.get('CLAUDE_CONFIG_DIR') or _default_claude_dir()
-	out = [('default', default_dir)]
 	root = accounts_root()
+	default_dir = os.environ.get('CLAUDE_CONFIG_DIR')
+	# A session on an extra account carries that account's folder here; it is not the default one.
+	if not default_dir or os.path.dirname(os.path.realpath(default_dir)) == os.path.realpath(
+		os.path.join(root, 'claude')
+	):
+		default_dir = _default_claude_dir()
+	out = [('default', default_dir)]
 	seen = {'default'}
 	try:
 		with open(os.path.join(root, 'accounts.json')) as f:
@@ -126,16 +131,28 @@ def resolve_dir(account=None):
 	return d
 
 
-def token(base=None):
+def _oauth_info(base=None):
 	base = base or os.environ.get('CLAUDE_CONFIG_DIR') or _default_claude_dir()
 	for name in ('.credentials.json', '.credentials'):
 		try:
 			with open(os.path.join(base, name)) as f:
-				if t := json.load(f)['claudeAiOauth']['accessToken']:
-					return t
+				oauth = json.load(f)['claudeAiOauth']
+			if t := oauth.get('accessToken'):
+				has_refresh = bool(oauth.get('refreshToken'))
+				raw_exp = oauth.get('expiresAt')
+				exp = None
+				if isinstance(raw_exp, (int, float)) and raw_exp > 0:
+					exp = float(raw_exp) / 1000.0 if raw_exp > 1e12 else float(raw_exp)
+				elif isinstance(raw_exp, str):
+					exp = epoch(raw_exp)
+				return t, has_refresh, exp
 		except (OSError, ValueError, KeyError, TypeError):
 			pass
 	raise Fail(f'no Claude login found in {base}: run claude and log in', 2)
+
+
+def token(base=None):
+	return _oauth_info(base)[0]
 
 
 def fetch(base=None):
@@ -143,15 +160,20 @@ def fetch(base=None):
 	# The login token goes along, so no variable may send it to another host.
 	if url != URL and urllib.parse.urlsplit(url).hostname not in ('127.0.0.1', 'localhost', '::1'):
 		raise Fail('CLAUDE_USAGE_URL must point at this machine', 2)
+	tok, has_refresh, expires_at = _oauth_info(base)
+	if has_refresh and expires_at is not None and expires_at <= time.time():
+		raise Fail('access token expired (still signed in): launch claude to refresh', 2)
 	req = urllib.request.Request(
 		url,
-		headers={'Authorization': 'Bearer ' + token(base), 'anthropic-beta': 'oauth-2025-04-20'},
+		headers={'Authorization': 'Bearer ' + tok, 'anthropic-beta': 'oauth-2025-04-20'},
 	)
 	try:
 		with urllib.request.urlopen(req, timeout=10) as r:
 			return json.loads(r.read())
 	except urllib.error.HTTPError as e:
 		if e.code == 401:
+			if has_refresh:
+				raise Fail('access token expired (still signed in): launch claude to refresh', 2) from None
 			raise Fail('login expired: run claude and log in again', 2) from None
 		if e.code == 429:
 			try:

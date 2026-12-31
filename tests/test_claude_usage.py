@@ -1,6 +1,7 @@
 import http.server
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -145,6 +146,32 @@ class Usage(unittest.TestCase):
 		)
 		self.assertEqual(r_one.returncode, 0, r_one.stderr)
 		self.assertIn('5h', r_one.stdout)
+
+	def test_all_inside_an_extra_account_keeps_the_real_default(self):
+		home = tempfile.mkdtemp()
+		self.addCleanup(shutil.rmtree, home)
+		accts = os.path.join(home, 'accts')
+		work = os.path.join(accts, 'claude', 'work')
+		for d, tok in ((os.path.join(home, '.claude'), 'tok-default'), (work, 'tok-work')):
+			os.makedirs(d)
+			with open(os.path.join(d, '.credentials.json'), 'w') as f:
+				json.dump({'claudeAiOauth': {'accessToken': tok}}, f)
+		env = {**self.env(), 'HOME': home, 'AGENT_ACCOUNTS_DIR': accts, 'CLAUDE_CONFIG_DIR': work}
+		r = subprocess.run([sys.executable, BIN, '--all'], check=False, capture_output=True, text=True, env=env)
+		self.assertEqual(r.returncode, 0, r.stderr)
+		self.assertEqual([h[0] for h in self.hits], ['Bearer tok-default', 'Bearer tok-work'])
+
+	def test_expired_access_token_with_refresh_token(self):
+		past_ms = int((time.time() - 3600) * 1000)
+		with open(os.path.join(self.home, '.credentials.json'), 'w') as f:
+			json.dump(
+				{'claudeAiOauth': {'accessToken': 'old', 'refreshToken': 'ref', 'expiresAt': past_ms}},
+				f,
+			)
+		r = self.run_usage()
+		self.assertEqual(r.returncode, 2)
+		self.assertIn('still signed in', r.stderr)
+		self.assertEqual(self.hits, [])
 
 
 if __name__ == '__main__':
