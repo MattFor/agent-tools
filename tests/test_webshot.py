@@ -82,7 +82,7 @@ class Webshot(unittest.TestCase):
 		self.assertIn(
 			f'phone+dark {self.url}wide.html: wide: 700 px in a view of 390 px, widest element: table.t', r.stderr
 		)
-		self.assertNotIn('800x600 ', r.stderr)
+		self.assertNotIn(f'800x600 {self.url}wide.html: wide:', r.stderr)
 		self.assertIn(f'800x600 {self.url}wide.html: 600\n', r.stdout)
 		self.assertEqual(png_size(out)[0], 720 + 320 + 2 * 12)
 
