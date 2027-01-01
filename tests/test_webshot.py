@@ -134,6 +134,15 @@ class Webshot(unittest.TestCase):
 		self.assertEqual(r.returncode, 0, r.stderr)
 		self.assertEqual(json.loads(r.stdout), ['clicked', 'new'])
 
+	def test_click_on_a_page_with_smooth_scrolling(self):
+		with open(os.path.join(self.d, 'smooth.html'), 'w') as f:
+			f.write(
+				'<!doctype html><style>html { scroll-behavior: smooth }</style><div style="height: 5000px"></div>'
+				'<button id="b" onclick="this.textContent = \'clicked\'">no</button><div style="height: 5000px"></div>'
+			)
+		r = self.run_webshot(self.url + 'smooth.html', '--click', '#b', '--eval', 'b.textContent')
+		self.assertEqual((r.returncode, r.stdout), (0, '"clicked"\n'), r.stderr)
+
 	def test_attach_leaves_the_running_app_as_it_is(self):
 		browser = next(
 			(

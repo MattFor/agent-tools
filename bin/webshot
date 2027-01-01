@@ -434,7 +434,8 @@ async function main() {
             await onElement(arg, 'e.focus(); e.select?.();');
             await send('Input.insertText', { text });
         } else {
-            const box = "e.scrollIntoView({ block: 'center' }); const b = e.getBoundingClientRect();";
+            const box =
+                "e.scrollIntoView({ block: 'center', behavior: 'instant' }); const b = e.getBoundingClientRect();";
             const [x, y] = (await onElement(arg, `${box} return [b.x + b.width / 2, b.y + b.height / 2];`)).value;
             await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
             for (const type of ['mousePressed', 'mouseReleased']) {

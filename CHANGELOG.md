@@ -13,6 +13,10 @@
 - `subst` says after a failed edit that the later commands of the same call still run on the old text.
 - A `seek -o` outline that is cut to names says how to see the line numbers and comments: a larger `-c` or a smaller folder.
 
+### Fixed
+
+- `webshot --click` hits its element on a page with smooth scrolling.
+
 ## [1.3.0] - 12:44 CET 26-12-2026
 
 ### Added
